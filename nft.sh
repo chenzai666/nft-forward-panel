@@ -1628,36 +1628,38 @@ do_add() {
         err "端口无效，请输入 1-65535 之间的数字。"
     done
 
-    local rule rp
-    for rule in "${RULES[@]}"; do
-        IFS='|' read -r rp _ _ _ <<< "$rule"
-        if [[ "$rp" == "$lport" ]]; then
-            err "本机端口 ${lport} 已存在转发规则，请先删除后再添加。"
-            return
-        fi
-    done
+    load_dns_rules
+    check_forward_available "$lport" || return 1
 
     if ! check_port_conflict "$lport"; then
         info "已取消。"
         return
     fi
 
-    local dip
+    local dip dport='' host
     while true; do
-        read -rp "请输入目标 IP 地址: " dip
-        if validate_ip "$dip"; then
-            break
+        read -rp "请输入目标 IPv4 或域名（可带 :端口）: " host || return 1
+        dip=${host,,}
+        dport=''
+        if [[ $dip == *:* ]]; then
+            dport=${dip##*:}
+            dip=${dip%:*}
+            validate_port "$dport" || { err "目标端口无效"; continue; }
         fi
-        err "IP 地址格式无效，请重新输入（如 192.168.1.100）。"
+        if validate_forward_domain "$dip"; then
+            do_add_dns_forward "$dip" "$lport" "$dport"
+            return $?
+        fi
+        validate_ip "$dip" && break
+        err "请输入 IPv4 或域名，例如 example.com:443"
     done
-
-    local dport
-    while true; do
+    while [[ -z "$dport" ]]; do
         read -rp "请输入目标端口 (1-65535) [默认: ${lport}]: " dport
         dport="${dport:-$lport}"
         if validate_port "$dport"; then
             break
         fi
+        dport=""
         err "端口无效，请输入 1-65535 之间的数字。"
     done
 
@@ -2372,6 +2374,29 @@ EOF
     log_action "安装 DNS 定时同步服务"
 }
 
+validate_forward_domain() {
+    local host=${1%.} label
+    [[ ${#host} -le 253 && $host == *.* && $host == *[a-z]* && $host != *. && $host != *..* ]] || return 1
+    local -a labels
+    IFS=. read -ra labels <<< "$host"
+    for label in "${labels[@]}"; do
+        [[ $label =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
+    done
+}
+
+check_forward_available() {
+    local rule port
+    for rule in "${RULES[@]}"; do
+        port=${rule%%|*}
+        if [[ $port == "$1" ]]; then err "入口端口 $1 已用于 IP 转发"; return 1; fi
+    done
+    for rule in "${DNS_RULES[@]}"; do
+        IFS='|' read -r _ port _ <<< "$rule"
+        if [[ $port == "$1" ]]; then err "入口端口 $1 已用于 DNS 转发"; return 1; fi
+    done
+    return 0
+}
+
 # ============== DNS 转发：新增 ==============
 do_add_dns_forward() {
     echo ""
@@ -2383,13 +2408,16 @@ do_add_dns_forward() {
     mkdir -p "${CONF_DIR}" "${BACKUP_DIR}" 2>/dev/null || true
     load_dns_rules
 
-    local domain
+    local domain="${1:-}" lport="${2:-}" dport="${3:-}" rule
     while true; do
-        read -rp "请输入目标域名（如 example.com，将自动解析 IP）: " domain
-        domain=$(echo "$domain" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-        if [[ -n "$domain" && "$domain" =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
+        if [[ -z "$domain" ]]; then
+            read -rp "请输入目标域名（如 example.com）: " domain || return 1
+        fi
+        domain=${domain,,}
+        if validate_forward_domain "$domain"; then
             break
         fi
+        domain=""
         err "域名格式无效，请重新输入。"
     done
 
@@ -2402,46 +2430,32 @@ do_add_dns_forward() {
         warn "域名 ${domain} 当前无法解析，规则仍会添加，定时同步将自动重试。"
     fi
 
-    # 检查域名是否已配置
-    local rule d
-    for rule in "${DNS_RULES[@]}"; do
-        IFS='|' read -r d _ _ _ <<< "$rule"
-        if [[ "$d" == "$domain" ]]; then
-            err "域名 ${domain} 已存在 DNS 转发规则，请先删除后再添加。"
-            return
-        fi
-    done
-
-    local lport
-    while true; do
-        read -rp "本机监听端口（1-65535）: " lport
-        if validate_port "$lport"; then
-            break
-        fi
-        err "端口无效，请输入 1-65535。"
-    done
-
-    if ! check_port_conflict "$lport"; then
-        info "已取消。"
-        return
+    if [[ -z "$lport" ]]; then
+        load_rules
+        while true; do
+            read -rp "本机监听端口（1-65535）: " lport
+            if validate_port "$lport"; then
+                break
+            fi
+            err "端口无效，请输入 1-65535。"
+        done
+        check_forward_available "$lport" || return 1
+        check_port_conflict "$lport" || return 1
     fi
 
     # 目标远程端口（默认与监听端口相同）
-    local dport
-    while true; do
+    while [[ -z "$dport" ]]; do
         read -rp "目标远程端口（1-65535，默认 ${lport}）: " dport
         dport="${dport:-$lport}"
         if validate_port "$dport"; then
             break
         fi
+        dport=""
         err "端口无效，请输入 1-65535。"
     done
 
     # 自动生成 set_name
-    local set_name
-    set_name=$(echo "${domain}" | tr '.' '_' | tr '-' '_')
-    set_name="${set_name}_${lport}"
-    set_name="${set_name:0:31}"
+    local set_name="dns_${lport}" input_set_name
     read -rp "nft set 名称 [默认: ${set_name}]: " input_set_name
     input_set_name=$(sanitize_rule_name "$input_set_name")
     set_name="${input_set_name:-$set_name}"
@@ -2449,7 +2463,12 @@ do_add_dns_forward() {
         err "set 名称只能包含字母、数字、下划线，且必须以字母开头。"
         return
     fi
-
+    for rule in "${DNS_RULES[@]}"; do
+        if [[ ${rule##*|} == "$set_name" ]]; then
+            err "nft set 名称已使用，请选择其他名称。"
+            return 1
+        fi
+    done
     echo ""
     echo "即将添加 DNS 动态转发规则:"
     echo "  域名: ${domain}"
@@ -2473,8 +2492,7 @@ do_add_dns_forward() {
     write_dnsmasq_conf || true
     install_dnsmasq || true
     firewall_open_dns_port "$lport"
-    write_dns_nft_conf || true
-    reload_dns_rules || true
+    write_dns_nft_conf && reload_dns_rules || { err "规则已保存，但 DNS 规则加载失败"; return 1; }
     sync_dns_to_nftset
 
     if [[ ! -f "/etc/systemd/system/${DNS_SET_SYNC_TIMER}" ]]; then
@@ -2776,7 +2794,9 @@ def valid_domain(value):
 
 def valid_forward_domain(value):
     value = (value or "").strip().lower()
-    return "." in value and any(ch.isalpha() for ch in value) and valid_domain(value)
+    value = value[:-1] if value.endswith('.') else value
+    return (len(value) <= 253 and '.' in value and any(ch.isalpha() for ch in value)
+            and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in value.split('.')))
 
 def split_host_port(value):
     value = str(value or "").strip().lower()
@@ -3253,6 +3273,9 @@ def import_rules_data(data):
         dport = str(item.get("dport", ""))
         if not valid_forward_domain(domain) or not valid_port(lport) or not valid_port(dport):
             raise ValueError("DNS 转发规则包含无效域名或端口")
+        if lport in used_ports:
+            raise ValueError("入口端口重复: %s" % lport)
+        used_ports.add(lport)
         set_name = unique_set_name(item.get("set_name") or ("%s_%s" % (domain.replace(".", "_").replace("-", "_"), lport)), clean_dns)
         clean_dns.append({"domain": domain, "lport": lport, "dport": dport, "set_name": set_name})
 
@@ -3333,7 +3356,7 @@ table{width:100%;border-collapse:separate;border-spacing:0 10px;padding:0 14px 1
 </style></head><body><div class="shell"><header class="topbar"><div class="brand"><div class="mark">N</div><span>nftables &#x8f6c;&#x53d1;&#x9762;&#x677f;</span></div><div class="topmeta"><span id="last">&#x6b63;&#x5728;&#x52a0;&#x8f7d;</span><button class="ghost small" id="logoutBtn">&#x9000;&#x51fa;&#x767b;&#x5f55;</button></div></header>
 <main class="wrap"><div class="toolbar"><div class="title"><h1>&#x8f6c;&#x53d1;&#x89c4;&#x5219;&#x63a7;&#x5236;&#x53f0;</h1><p>&#x7ba1;&#x7406; nftables &#x8f6c;&#x53d1;&#x89c4;&#x5219;&#x4e0e;&#x91cd;&#x8f7d;&#x72b6;&#x6001;&#x3002;</p></div><div class="actions"><button class="ghost" id="refreshBtn">&#x5237;&#x65b0;</button><button class="ghost" id="exportBtn">&#x5bfc;&#x51fa;</button><button class="ghost" id="importBtn">&#x5bfc;&#x5165;</button><button class="secondary" id="reloadBtn">&#x91cd;&#x8f7d; nft</button><input id="importFile" type="file" accept="application/json,.json" style="display:none"></div></div>
 <div class="status-grid"><div class="metric"><div class="label">nftables</div><div class="value" id="nftState">-</div><div class="hint">&#x7cfb;&#x7edf;&#x670d;&#x52a1;&#x72b6;&#x6001;</div></div><div class="metric"><div class="label">Web &#x9762;&#x677f;</div><div class="value" id="panelState">-</div><div class="hint">&#x9762;&#x677f;&#x670d;&#x52a1;</div></div><div class="metric"><div class="label">&#x666e;&#x901a;&#x8f6c;&#x53d1;</div><div class="value" id="portCount">0</div><div class="hint">DNAT &#x89c4;&#x5219;&#x6570;&#x91cf;</div></div><div class="metric"><div class="label">DNS &#x8f6c;&#x53d1;</div><div class="value" id="dnsCount">0</div><div class="hint">&#x57df;&#x540d;&#x89c4;&#x5219;&#x6570;&#x91cf;</div></div></div>
-<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9</span></p></section>
+<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport</span></p></section>
 <section class="panel"><div class="panel-head"><h2>&#x89c4;&#x5219;&#x5217;&#x8868;</h2><span class="badge blue" id="totalBadge">0 &#x6761;</span></div><div class="panel-body"><div id="allRules"></div></div></section></div></main></div>
 <script>
 const $=id=>document.getElementById(id);let editPort=null;let editDns=null;
@@ -3343,7 +3366,7 @@ function stateClass(v){return v==='active'?'ok':(v==='inactive'||!v?'warn':'bad'
 function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
 function switchForm(tab){document.querySelectorAll('#formTabs .tab').forEach((b,i)=>b.classList.toggle('active',(tab==='port'?i===0:i===1)));$('portForm').style.display=tab==='port'?'grid':'none';$('dnsForm').style.display=tab==='dns'?'grid':'none'}
 function normalizeRules(d){const rows=[];(d.port_rules||[]).forEach(r=>rows.push({kind:'rules',type:'IP',name:r.name||'\u672a\u547d\u540d',lport:r.lport,target:r.dip,dport:r.dport,host:r.dip,delId:r.lport,raw:r}));(d.dns_rules||[]).forEach(r=>rows.push({kind:'dns',type:'DNS',name:r.domain,lport:r.lport,target:r.domain,dport:r.dport,host:r.domain,delId:r.domain+'|'+r.lport,raw:r}));return rows.sort((a,b)=>(Number(a.lport)||0)-(Number(b.lport)||0)||a.target.localeCompare(b.target))}
-function table(rows){if(!rows.length)return '<div class="empty"><strong>\u6682\u65e0\u89c4\u5219</strong><span>\u6dfb\u52a0\u540e\u4f1a\u663e\u793a\u5728\u8fd9\u91cc\u3002</span></div>';const heads=['\u540d\u79f0','\u5165\u53e3','\u76ee\u6807','\u7c7b\u578b','\u8fde\u901a\u6027','\u64cd\u4f5c'];return '<table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>{const badge=r.type==='DNS'?'<span class="badge amber">DNS</span>':'<span class="badge green">IP</span>';const test='<button class="ghost small testbtn" data-host="'+esc(r.host)+'" data-port="'+esc(r.dport)+'">\u6d4b\u8bd5</button> <span class="testout" data-test="'+esc(r.host)+':'+esc(r.dport)+'"></span>';const editData=r.kind==='rules'?' data-kind="rules" data-id="'+esc(r.lport)+'" data-name="'+esc(r.raw.name||'')+'" data-lport="'+esc(r.lport)+'" data-dip="'+esc(r.target)+'" data-dport="'+esc(r.dport)+'"':' data-kind="dns" data-id="'+esc(r.delId)+'" data-domain="'+esc(r.target)+'" data-lport="'+esc(r.lport)+'" data-dport="'+esc(r.dport)+'" data-set="'+esc(r.raw.set_name)+'"';const ops='<button class="ghost small editbtn"'+editData+'>\u7f16\u8f91</button> <button class="danger small delbtn" data-kind="'+r.kind+'" data-id="'+esc(r.delId)+'">\u5220\u9664</button>';return '<tr><td data-label="'+heads[0]+'" class="namecell">'+esc(r.name)+'</td><td data-label="'+heads[1]+'"><span class="badge blue">'+esc(r.lport)+'</span></td><td data-label="'+heads[2]+'" class="target">'+esc(r.target)+':'+esc(r.dport)+'</td><td data-label="'+heads[3]+'">'+badge+'</td><td data-label="'+heads[4]+'">'+test+'</td><td data-label="\u64cd\u4f5c">'+ops+'</td></tr>'}).join('')+'</tbody></table>'}
+function table(rows){if(!rows.length)return '<div class="empty"><strong>\u6682\u65e0\u89c4\u5219</strong><span>\u6dfb\u52a0\u540e\u4f1a\u663e\u793a\u5728\u8fd9\u91cc\u3002</span></div>';const heads=['\u540d\u79f0','\u5165\u53e3','\u76ee\u6807','\u7c7b\u578b','\u8fde\u901a\u6027','\u64cd\u4f5c'];return '<table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>{const badge=r.type==='DNS'?'<span class="badge amber">DNS</span>':'<span class="badge green">IP</span>';const test='<button class="ghost small testbtn" data-host="'+esc(r.host)+'" data-port="'+esc(r.dport)+'">\u6d4b\u8bd5</button> <span class="testout" data-test="'+esc(r.host)+':'+esc(r.dport)+'"></span>';const editData=r.kind==='rules'?' data-kind="rules" data-id="'+esc(r.lport)+'" data-name="'+esc(r.raw.name||'')+'" data-lport="'+esc(r.lport)+'" data-dip="'+esc(r.target)+'" data-dport="'+esc(r.dport)+'"':' data-kind="dns" data-id="'+esc(r.delId)+'" data-domain="'+esc(r.target)+'" data-lport="'+esc(r.lport)+'" data-dport="'+esc(r.dport)+'" data-set="'+esc(r.raw.set_name)+'"';const copy=r.kind==='dns'?'<button class="ghost small copydns"'+editData+'>同域名新增</button> ':'';const ops=copy+'<button class="ghost small editbtn"'+editData+'>\u7f16\u8f91</button> <button class="danger small delbtn" data-kind="'+r.kind+'" data-id="'+esc(r.delId)+'">\u5220\u9664</button>';return '<tr><td data-label="'+heads[0]+'" class="namecell">'+esc(r.name)+'</td><td data-label="'+heads[1]+'"><span class="badge blue">'+esc(r.lport)+'</span></td><td data-label="'+heads[2]+'" class="target">'+esc(r.target)+':'+esc(r.dport)+'</td><td data-label="'+heads[3]+'">'+badge+'</td><td data-label="'+heads[4]+'">'+test+'</td><td data-label="\u64cd\u4f5c">'+ops+'</td></tr>'}).join('')+'</tbody></table>'}
 async function load(){try{const d=await api('/api/state');const rows=normalizeRules(d);$('nftState').textContent=d.nftables||'-';$('panelState').textContent=d.panel||'-';$('nftState').className='value '+stateClass(d.nftables);$('panelState').className='value '+stateClass(d.panel);$('portCount').textContent=d.port_rules.length;$('dnsCount').textContent=d.dns_rules.length;$('totalBadge').textContent=rows.length+' \u6761';$('allRules').innerHTML=table(rows);$('last').textContent='\u6700\u540e\u5237\u65b0 '+new Date().toLocaleTimeString()}catch(e){$('last').textContent='\u52a0\u8f7d\u5931\u8d25';showMsg(e.message,'error')}}
 function clearPortEdit(){editPort=null;['name','lport','target'].forEach(id=>$(id).value='');$('addRuleBtn').textContent='\u6dfb\u52a0\u8f6c\u53d1'}
 function clearDnsEdit(){editDns=null;['domain','dlport','ddport','setname'].forEach(id=>$(id).value='');$('addDnsBtn').textContent='\u6dfb\u52a0 DNS \u8f6c\u53d1'}
@@ -3355,7 +3378,7 @@ async function reloadRules(){try{await api('/api/reload',{method:'POST'});showMs
 function exportRules(){window.location.href='/api/export'}
 async function importRules(file){if(!file)return;if(!confirm('\u5bfc\u5165\u540e\u4f1a\u8986\u76d6\u5f53\u524d\u9762\u677f\u89c4\u5219\uff0c\u786e\u8ba4\u7ee7\u7eed\uff1f'))return;try{const text=await file.text();const data=JSON.parse(text);const res=await api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});showMsg('\u5bfc\u5165\u5b8c\u6210\uff1a\u666e\u901a '+res.port_count+' \u6761\uff0cDNS '+res.dns_count+' \u6761\u3002');load()}catch(e){showMsg('\u5bfc\u5165\u5931\u8d25\uff1a'+e.message,'error')}finally{$('importFile').value=''}}
 async function testConn(btn){const out=btn.parentElement.querySelector('.testout');btn.disabled=true;out.textContent='\u6d4b\u8bd5\u4e2d...';out.className='testout';try{const d=await api('/api/test',{method:'POST',body:JSON.stringify({host:btn.dataset.host,port:btn.dataset.port,timeout:3})});if(d.ok){out.textContent='\u53ef\u8fbe '+d.elapsed_ms+'ms';out.className='testout ok'}else{out.textContent='\u5931\u8d25 '+d.elapsed_ms+'ms';out.className='testout bad';showMsg((d.host||btn.dataset.host)+':'+(d.port||btn.dataset.port)+' '+(d.error||'\u4e0d\u53ef\u8fbe'),'error')}}catch(e){out.textContent='\u5931\u8d25';out.className='testout bad';showMsg(e.message,'error')}finally{btn.disabled=false}}
-$('logoutBtn').addEventListener('click',async()=>{try{await fetch('/api/logout',{method:'POST'})}catch(_){}location.href='/login'});$('refreshBtn').addEventListener('click',load);$('reloadBtn').addEventListener('click',reloadRules);$('exportBtn').addEventListener('click',exportRules);$('importBtn').addEventListener('click',()=>$('importFile').click());$('importFile').addEventListener('change',e=>importRules(e.target.files[0]));$('addRuleBtn').addEventListener('click',addRule);$('addDnsBtn').addEventListener('click',addDns);document.querySelectorAll('#formTabs .tab').forEach(btn=>btn.addEventListener('click',()=>switchForm(btn.dataset.form)));document.addEventListener('click',e=>{const delBtn=e.target.closest('.delbtn');if(delBtn)del(delBtn.dataset.kind,delBtn.dataset.id);const testBtn=e.target.closest('.testbtn');if(testBtn)testConn(testBtn);const editBtn=e.target.closest('.editbtn');if(editBtn)edit(editBtn)});load();
+$('logoutBtn').addEventListener('click',async()=>{try{await fetch('/api/logout',{method:'POST'})}catch(_){}location.href='/login'});$('refreshBtn').addEventListener('click',load);$('reloadBtn').addEventListener('click',reloadRules);$('exportBtn').addEventListener('click',exportRules);$('importBtn').addEventListener('click',()=>$('importFile').click());$('importFile').addEventListener('change',e=>importRules(e.target.files[0]));$('addRuleBtn').addEventListener('click',addRule);$('addDnsBtn').addEventListener('click',addDns);document.querySelectorAll('#formTabs .tab').forEach(btn=>btn.addEventListener('click',()=>switchForm(btn.dataset.form)));document.addEventListener('click',e=>{const copy=e.target.closest('.copydns');if(copy){clearDnsEdit();switchForm('dns');$('domain').value=copy.dataset.domain;$('ddport').value=copy.dataset.dport;$('dlport').focus();return}const delBtn=e.target.closest('.delbtn');if(delBtn)del(delBtn.dataset.kind,delBtn.dataset.id);const testBtn=e.target.closest('.testbtn');if(testBtn)testConn(testBtn);const editBtn=e.target.closest('.editbtn');if(editBtn)edit(editBtn)});load();
 </script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
@@ -3534,8 +3557,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("原端口格式无效")
 
                 old_port_rules = load_rules()
-                removed = [r for r in old_port_rules if r["lport"] == old_lport]
-                port_rules = [r for r in old_port_rules if r["lport"] not in (old_lport, lport)]
+                dns_rules = load_dns_rules()
+                editing = data.get("old_lport") not in (None, "")
+                removed = [r for r in old_port_rules if editing and r["lport"] == old_lport]
+                if editing and not removed:
+                    raise ValueError("原规则不存在，请刷新面板")
+                port_rules = [r for r in old_port_rules if r not in removed]
+                if any(r["lport"] == lport for r in port_rules + dns_rules):
+                    raise ValueError("入口端口 %s 已使用，请更换入口端口或编辑已有规则" % lport)
 
                 if valid_ip(target):
                     port_rules.append({"name": name, "lport": lport, "dip": target, "dport": dport})
@@ -3547,9 +3576,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.ok({"status": "ok", "kind": "port"})
                     return
 
-                dns_rules = load_dns_rules()
-                dns_rules = [r for r in dns_rules if not (r["domain"] == target and r["lport"] == lport)]
-                set_name = unique_set_name("%s_%s" % (target.replace(".", "_").replace("-", "_"), lport), dns_rules)
+                set_name = unique_set_name("dns_" + lport, dns_rules)
                 dns_rules.append({"domain": target, "lport": lport, "dport": dport, "set_name": set_name})
                 backup(CONF_FILE); backup(DNS_USER_CONF)
                 write_rules(port_rules); write_dns_user_rules(dns_rules); write_dns_nft(dns_rules); reload_nft(); open_firewall_port(lport)
@@ -3563,16 +3590,17 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.body()
                 domain = str(data.get("domain", "")).strip().lower()
                 lport, dport = str(data.get("lport", "")), str(data.get("dport", ""))
-                if not valid_domain(domain) or not valid_port(lport) or not valid_port(dport):
+                if not valid_forward_domain(domain) or not valid_port(lport) or not valid_port(dport):
                     raise ValueError("域名或端口格式无效")
                 rules = load_dns_rules()
                 old_index = data.get("old_index")
                 skip_index = dns_rule_index(rules, old_index)
-                set_name = unique_set_name(data.get("set_name") or ("%s_%s" % (domain.replace(".", "_").replace("-", "_"), lport)), rules, skip_index)
+                set_name = unique_set_name(data.get("set_name") or "dns_" + lport, rules, skip_index)
                 old_rule = None
                 if skip_index is not None:
                     old_rule = rules.pop(skip_index)
-                rules = [r for r in rules if not (r["domain"] == domain and r["lport"] == lport)]
+                if any(r["lport"] == lport for r in load_rules() + rules):
+                    raise ValueError("入口端口 %s 已使用，请更换入口端口或编辑已有规则" % lport)
                 rules.append({"domain": domain, "lport": lport, "dport": dport, "set_name": set_name})
                 backup(DNS_USER_CONF); write_dns_user_rules(rules); write_dns_nft(rules); reload_nft(); open_firewall_port(lport)
                 ensure_dns_sync_timer()
@@ -3963,7 +3991,7 @@ main_menu() {
         echo "  1) 安装 nftables"
         echo "  2) 安装 iptables-persistent（持久化）"
         echo "  3) 查看现有端口转发"
-        echo "  4) 新增端口转发"
+        echo "  4) 新增端口转发（IPv4 / 域名）"
         echo "  5) 删除端口转发"
         echo "  6) 一键清空所有转发"
         echo "  7) 诊断/自检"
