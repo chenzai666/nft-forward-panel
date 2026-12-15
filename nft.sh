@@ -2662,6 +2662,44 @@ def ensure_dirs():
     os.makedirs(CONF_DIR, exist_ok=True)
     os.makedirs(BACKUP_DIR, exist_ok=True)
 
+NOTICE_FILE = os.path.join(CONF_DIR, 'panel-notice.json')
+
+
+def load_notice():
+    try:
+        with open(NOTICE_FILE, encoding='utf-8') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def save_notice(data):
+    if data == {'withdraw': True}:
+        try:
+            os.unlink(NOTICE_FILE)
+        except FileNotFoundError:
+            pass
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get('text'), str):
+        raise ValueError('请填写公告内容')
+    text = data['text'].strip()
+    kind = data.get('kind', 'info')
+    if kind not in ('info', 'maintenance', 'urgent') or not 1 <= len(text) <= 1000:
+        raise ValueError('请选择公告类型并填写 1–1000 字的内容')
+    notice = {'text': text, 'kind': kind, 'updated': int(time.time())}
+    tmp = NOTICE_FILE + '.' + secrets.token_hex(12)
+    try:
+        with open(tmp, 'x', encoding='utf-8') as f:
+            json.dump(notice, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, NOTICE_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return notice
+
+
 def ensure_persistence():
     ensure_dirs()
     include_line = 'include "/etc/nftables.d/*.conf"'
@@ -3003,10 +3041,26 @@ table{width:100%;border-collapse:separate;border-spacing:0 10px;padding:0 14px 1
 .form{padding:16px;display:grid;grid-template-columns:1.2fr 1fr 1fr 1.2fr auto;gap:12px;align-items:end}.form.unified-fields{grid-template-columns:1.2fr 1fr 1.8fr auto}.form.dns-fields{grid-template-columns:1.1fr 1.4fr 1fr 1fr 1fr auto}.field{display:grid;gap:6px;min-width:0}.field label{font-size:12px;color:#526071;font-weight:750}input{width:100%;min-width:0;height:38px;border:1px solid rgba(255,255,255,.58);border-radius:10px;padding:0 11px;font-size:14px;background:rgba(255,255,255,.58);color:#111827}input:focus{outline:2px solid rgba(147,197,253,.75);border-color:rgba(96,165,250,.75)}.side-note{padding:12px 14px;margin:0 16px 16px;border-radius:12px;background:rgba(255,255,255,.36);border:1px solid rgba(255,255,255,.46);color:#526071;font-size:13px}.msg{position:fixed;right:20px;bottom:20px;max-width:min(460px,calc(100vw - 40px));white-space:pre-wrap;background:rgba(15,23,42,.88);color:#e5e7eb;border-radius:12px;padding:13px 15px;display:none;font-size:13px;box-shadow:0 18px 50px rgba(15,23,42,.25);z-index:10}.msg.show{display:block}.msg.error{background:rgba(127,29,29,.92)}.msg.success{background:rgba(6,78,59,.92)}
 @media(max-width:980px){body{background-attachment:scroll}.form,.form.dns-fields{grid-template-columns:repeat(2,minmax(0,1fr))}.form button{grid-column:1/-1}.toolbar{align-items:flex-start;flex-direction:column}.actions{width:100%}.actions button{flex:1}.topbar{padding:0 16px}}
 @media(max-width:680px){.wrap{padding:14px}.form,.form.dns-fields{grid-template-columns:1fr}.topmeta #last{display:none}.brand span{font-size:15px}table{border-spacing:0;padding:0}th{display:none}tr{display:block;border-bottom:1px solid rgba(255,255,255,.30);padding:9px 0;background:rgba(255,255,255,.42)}td{display:flex;justify-content:space-between;gap:14px;border:0;background:transparent;padding:7px 14px;word-break:break-all}tr td:first-child,tr td:last-child{border-radius:0}td:before{content:attr(data-label);color:#64748b;font-size:12px;font-weight:700;flex:0 0 auto}.namecell{font-weight:800}}
+.notice{--accent:#1d4ed8;--tint:#eaf3ff;margin:0 0 18px;padding:15px 18px;background:var(--tint);border:1px solid #ffffffab;border-left:4px solid var(--accent);border-radius:14px;box-shadow:0 6px 20px #1e3a8a09}
+.notice[data-kind=maintenance]{--accent:#964309;--tint:#fff6de}.notice[data-kind=urgent]{--accent:#b42336;--tint:#fff0f1}
+.notice header{display:flex;align-items:center;gap:9px;color:var(--accent);flex-wrap:wrap}.notice time{font-size:12px;color:#526071;margin-left:auto}.notice p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;margin:6px 0 0;max-height:13em;overflow:auto}
+#noticeDialog{width:min(500px,94vw);padding:22px;border:0;border-radius:20px;background:#f5f9ff;color:var(--text);box-shadow:0 18px 60px #0f172a33}#noticeDialog::backdrop{background:#16274366;backdrop-filter:blur(4px)}
+#noticeForm{display:grid;gap:16px}#noticeForm h2{margin:0;font-size:18px}#noticeForm select,#noticeForm textarea{font:inherit;line-height:1.5;padding:10px;border:1px solid #cedbea;border-radius:10px;background:white;color:inherit;width:100%}#noticeForm textarea{resize:vertical;min-height:120px}#noticeForm footer{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}#noticeRemove{margin-right:auto}#noticeError{color:#b42336;font-size:13px}#noticeError:empty{display:none}
+@media(max-width:540px){.notice time{width:100%;padding-left:27px}#noticeDialog{padding:15px}#noticeForm button{padding:0 10px}}
 </style></head><body><div class="shell"><header class="topbar"><div class="brand"><div class="mark">N</div><span>nftables &#x8f6c;&#x53d1;&#x9762;&#x677f;</span></div><div class="topmeta"><span id="last">&#x6b63;&#x5728;&#x52a0;&#x8f7d;</span><button class="ghost small" id="logoutBtn">&#x9000;&#x51fa;&#x767b;&#x5f55;</button></div></header>
-<main class="wrap"><div class="toolbar"><div class="title"><h1>&#x8f6c;&#x53d1;&#x89c4;&#x5219;&#x63a7;&#x5236;&#x53f0;</h1><p>&#x7ba1;&#x7406; nftables &#x8f6c;&#x53d1;&#x89c4;&#x5219;&#x4e0e;&#x91cd;&#x8f7d;&#x72b6;&#x6001;&#x3002;</p></div><div class="actions"><button class="ghost" id="refreshBtn">&#x5237;&#x65b0;</button><button class="ghost" id="exportBtn">&#x5bfc;&#x51fa;</button><button class="ghost" id="importBtn">&#x5bfc;&#x5165;</button><button class="secondary" id="reloadBtn">&#x91cd;&#x8f7d; nft</button><input id="importFile" type="file" accept="application/json,.json" style="display:none"></div></div>
+<main class="wrap"><div class="toolbar"><div class="title"><h1>&#x8f6c;&#x53d1;&#x89c4;&#x5219;&#x63a7;&#x5236;&#x53f0;</h1><p>&#x7ba1;&#x7406; nftables &#x8f6c;&#x53d1;&#x89c4;&#x5219;&#x4e0e;&#x91cd;&#x8f7d;&#x72b6;&#x6001;&#x3002;</p></div><div class="actions"><button class="ghost" id="noticeBtn" disabled>公告管理</button><button class="ghost" id="refreshBtn">&#x5237;&#x65b0;</button><button class="ghost" id="exportBtn">&#x5bfc;&#x51fa;</button><button class="ghost" id="importBtn">&#x5bfc;&#x5165;</button><button class="secondary" id="reloadBtn">&#x91cd;&#x8f7d; nft</button><input id="importFile" type="file" accept="application/json,.json" style="display:none"></div></div>
+<aside class="notice" id="noticeBar" aria-live="polite" aria-label="面板公告" hidden>
+<header><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 9h5l12-5v16L8 15H3zM8 9v6m-4 0 2 6h4l-2-6"/></svg><strong id="noticeLabel"></strong><time id="noticeTime"></time></header>
+<p id="noticeText"></p></aside>
+<dialog id="noticeDialog" aria-labelledby="noticeHeading"><form id="noticeForm">
+<h2 id="noticeHeading">公告管理</h2>
+<div class="field"><label for="noticeKind">公告类型</label><select id="noticeKind"><option value="info">普通公告</option><option value="maintenance">维护通知</option><option value="urgent">紧急通知</option></select></div>
+<div class="field"><label for="noticeInput">公告内容 · 登录后可见，最多 1000 字</label><textarea id="noticeInput" rows="6" maxlength="1000" required placeholder="填写维护时间、受影响的线路等信息，支持换行。"></textarea></div>
+<div id="noticeError" role="alert"></div>
+<footer><button type="button" class="danger" id="noticeRemove" hidden>撤下公告</button><button type="button" class="ghost" id="noticeCancel">取消</button><button id="noticeSave" type="submit">发布公告</button></footer>
+</form></dialog>
 <div class="status-grid"><div class="metric"><div class="label">nftables</div><div class="value" id="nftState">-</div><div class="hint">&#x7cfb;&#x7edf;&#x670d;&#x52a1;&#x72b6;&#x6001;</div></div><div class="metric"><div class="label">Web &#x9762;&#x677f;</div><div class="value" id="panelState">-</div><div class="hint">&#x9762;&#x677f;&#x670d;&#x52a1;</div></div><div class="metric"><div class="label">&#x666e;&#x901a;&#x8f6c;&#x53d1;</div><div class="value" id="portCount">0</div><div class="hint">DNAT &#x89c4;&#x5219;&#x6570;&#x91cf;</div></div><div class="metric"><div class="label">DNS &#x8f6c;&#x53d1;</div><div class="value" id="dnsCount">0</div><div class="hint">&#x57df;&#x540d;&#x89c4;&#x5219;&#x6570;&#x91cf;</div></div></div>
-<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.2</span></p></section>
+<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.3</span></p></section>
 <section class="panel"><div class="panel-head"><h2>&#x89c4;&#x5219;&#x5217;&#x8868;</h2><span class="badge blue" id="totalBadge">0 &#x6761;</span></div><div class="panel-body"><div id="allRules"></div></div></section></div></main></div>
 <script>
 const $=id=>document.getElementById(id);let editPort=null;let editDns=null;
@@ -3017,7 +3071,50 @@ function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,m=>({'&':'&amp;',
 function switchForm(tab){document.querySelectorAll('#formTabs .tab').forEach((b,i)=>b.classList.toggle('active',(tab==='port'?i===0:i===1)));$('portForm').style.display=tab==='port'?'grid':'none';$('dnsForm').style.display=tab==='dns'?'grid':'none'}
 function normalizeRules(d){const rows=[];(d.port_rules||[]).forEach(r=>rows.push({kind:'rules',type:'IP',name:r.name||'\u672a\u547d\u540d',lport:r.lport,target:r.dip,dport:r.dport,host:r.dip,delId:r.lport,raw:r}));(d.dns_rules||[]).forEach(r=>rows.push({kind:'dns',type:'DNS',name:r.name||r.domain,lport:r.lport,target:r.domain,dport:r.dport,host:r.domain,delId:r.domain+'|'+r.lport,raw:r}));return rows.sort((a,b)=>(Number(a.lport)||0)-(Number(b.lport)||0)||a.target.localeCompare(b.target))}
 function table(rows){if(!rows.length)return '<div class="empty"><strong>\u6682\u65e0\u89c4\u5219</strong><span>\u6dfb\u52a0\u540e\u4f1a\u663e\u793a\u5728\u8fd9\u91cc\u3002</span></div>';const heads=['\u540d\u79f0','\u5165\u53e3','\u76ee\u6807','\u7c7b\u578b','\u8fde\u901a\u6027','\u64cd\u4f5c'];return '<table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>{const badge=r.type==='DNS'?'<span class="badge amber">DNS</span>':'<span class="badge green">IP</span>';const test='<button class="ghost small testbtn" data-host="'+esc(r.host)+'" data-port="'+esc(r.dport)+'">\u6d4b\u8bd5</button> <span class="testout" data-test="'+esc(r.host)+':'+esc(r.dport)+'"></span>';const editData=r.kind==='rules'?' data-kind="rules" data-id="'+esc(r.lport)+'" data-name="'+esc(r.raw.name||'')+'" data-lport="'+esc(r.lport)+'" data-dip="'+esc(r.target)+'" data-dport="'+esc(r.dport)+'"':' data-kind="dns" data-name="'+esc(r.raw.name||'')+'" data-id="'+esc(r.delId)+'" data-domain="'+esc(r.target)+'" data-lport="'+esc(r.lport)+'" data-dport="'+esc(r.dport)+'" data-set="'+esc(r.raw.set_name)+'"';const copy=r.kind==='dns'?'<button class="ghost small copydns"'+editData+'>同域名新增</button> ':'';const ops=copy+'<button class="ghost small editbtn"'+editData+'>\u7f16\u8f91</button> <button class="danger small delbtn" data-kind="'+r.kind+'" data-id="'+esc(r.delId)+'">\u5220\u9664</button>';return '<tr><td data-label="'+heads[0]+'" class="namecell">'+esc(r.name)+'</td><td data-label="'+heads[1]+'"><span class="badge blue">'+esc(r.lport)+'</span></td><td data-label="'+heads[2]+'" class="target">'+esc(r.target)+':'+esc(r.dport)+'</td><td data-label="'+heads[3]+'">'+badge+'</td><td data-label="'+heads[4]+'">'+test+'</td><td data-label="\u64cd\u4f5c">'+ops+'</td></tr>'}).join('')+'</tbody></table>'}
-async function load(){try{const d=await api('/api/state');const rows=normalizeRules(d);$('nftState').textContent=d.nftables||'-';$('panelState').textContent=d.panel||'-';$('nftState').className='value '+stateClass(d.nftables);$('panelState').className='value '+stateClass(d.panel);$('portCount').textContent=d.port_rules.length;$('dnsCount').textContent=d.dns_rules.length;$('totalBadge').textContent=rows.length+' \u6761';$('allRules').innerHTML=table(rows);$('last').textContent='\u6700\u540e\u5237\u65b0 '+new Date().toLocaleTimeString()}catch(e){$('last').textContent='\u52a0\u8f7d\u5931\u8d25';showMsg(e.message,'error')}}
+let notice=null,noticeVersion=0;
+function renderNotice(value){
+  notice=value;
+  $('noticeBar').hidden=!value;
+  $('noticeText').textContent=value?.text||'';
+  if(!value)return;
+  $('noticeBar').dataset.kind=value.kind;
+  $('noticeLabel').textContent=({info:'普通公告',maintenance:'维护通知',urgent:'紧急通知'})[value.kind]||'面板公告';
+  const stamp=new Date(value.updated*1000);
+  $('noticeTime').dateTime=stamp.toISOString();
+  $('noticeTime').textContent='更新于 '+stamp.toLocaleString('zh-CN',{hour12:false});
+}
+async function loadNotice(){
+  if($('noticeDialog').open)return;
+  const version=++noticeVersion;
+  try{const value=await api('/api/notice',{cache:'no-store'});if(version===noticeVersion)renderNotice(value)}
+  catch(e){showMsg(e.message,'error')}
+  finally{$('noticeBtn').disabled=false}
+}
+$('noticeBtn').onclick=()=>{
+  ++noticeVersion;
+  $('noticeKind').value=notice?.kind||'info';
+  $('noticeInput').value=notice?.text||'';
+  $('noticeRemove').hidden=!notice;
+  $('noticeSave').textContent=notice?'保存修改':'发布公告';
+  $('noticeError').textContent='';
+  $('noticeDialog').showModal();$('noticeInput').focus();
+};
+$('noticeCancel').onclick=()=>$('noticeDialog').close();
+async function saveNotice(remove){
+  const data=remove?{withdraw:true}:{kind:$('noticeKind').value,text:$('noticeInput').value.trim()};
+  if(!remove&&!data.text){$('noticeError').textContent='请填写公告内容';return}
+  const controls=$('noticeForm').querySelectorAll('button,textarea,select');
+  controls.forEach(el=>el.disabled=true);
+  try{
+    const result=await api('/api/notice',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    ++noticeVersion;renderNotice(result);$('noticeDialog').close();showMsg(remove?'公告已撤下':'公告已发布');
+  }catch(e){$('noticeError').textContent=e.message}
+  finally{controls.forEach(el=>el.disabled=false)}
+}
+$('noticeDialog').oncancel=e=>{if($('noticeSave').disabled)e.preventDefault()};
+$('noticeForm').onsubmit=e=>{e.preventDefault();saveNotice(false)};
+$('noticeRemove').onclick=()=>{if(confirm('确定撤下当前公告？'))saveNotice(true)};
+async function load(){loadNotice();try{const d=await api('/api/state');const rows=normalizeRules(d);$('nftState').textContent=d.nftables||'-';$('panelState').textContent=d.panel||'-';$('nftState').className='value '+stateClass(d.nftables);$('panelState').className='value '+stateClass(d.panel);$('portCount').textContent=d.port_rules.length;$('dnsCount').textContent=d.dns_rules.length;$('totalBadge').textContent=rows.length+' \u6761';$('allRules').innerHTML=table(rows);$('last').textContent='\u6700\u540e\u5237\u65b0 '+new Date().toLocaleTimeString()}catch(e){$('last').textContent='\u52a0\u8f7d\u5931\u8d25';showMsg(e.message,'error')}}
 function clearPortEdit(){editPort=null;['name','lport','target'].forEach(id=>$(id).value='');$('addRuleBtn').textContent='\u6dfb\u52a0\u8f6c\u53d1'}
 function clearDnsEdit(){editDns=null;['dnsname','domain','dlport','ddport','setname'].forEach(id=>$(id).value='');$('addDnsBtn').textContent='\u6dfb\u52a0 DNS \u8f6c\u53d1'}
 async function addRule(){try{const wasEdit=!!editPort;const body={name:$('name').value,lport:$('lport').value,target:$('target').value};if(editPort)body.old_lport=editPort.old_lport;const res=await api('/api/rules',{method:'POST',body:JSON.stringify(body)});clearPortEdit();showMsg(res.kind==='dns'?(wasEdit?'DNS \u8f6c\u53d1\u5df2\u4fee\u6539\u5e76\u91cd\u8f7d\u3002':'DNS \u8f6c\u53d1\u5df2\u6dfb\u52a0\u5e76\u91cd\u8f7d\u3002'):(wasEdit?'\u666e\u901a\u8f6c\u53d1\u5df2\u4fee\u6539\u5e76\u91cd\u8f7d\u3002':'\u666e\u901a\u8f6c\u53d1\u5df2\u6dfb\u52a0\u5e76\u91cd\u8f7d\u3002'));load()}catch(e){showMsg(e.message,'error')}}
@@ -3167,7 +3264,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.require_auth():
             return
-        if self.path == "/api/state":
+        if self.path == '/api/notice':
+            try:
+                self.ok(load_notice())
+            except (OSError, ValueError):
+                self.fail(HTTPStatus.INTERNAL_SERVER_ERROR, '读取公告失败')
+        elif self.path == "/api/state":
             self.ok(status())
         elif self.path == "/api/export":
             raw = json.dumps(export_rules_data(), ensure_ascii=False, indent=2).encode("utf-8")
@@ -3191,7 +3293,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self.require_auth():
             return
         try:
-            if self.path == "/api/rules":
+            if self.path == '/api/notice':
+                if self.headers.get_content_type() != 'application/json' or not 0 < int(self.headers.get('Content-Length', '0')) <= 16384:
+                    raise ValueError('公告请求格式或长度无效')
+                self.ok(save_notice(self.body()))
+            elif self.path == "/api/rules":
                 data = self.body()
                 name = safe_name(data.get("name"))
                 lport = str(data.get("lport", ""))
