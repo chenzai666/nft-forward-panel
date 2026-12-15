@@ -946,6 +946,15 @@ check_port_conflict() {
 }
 
 # ============== 初始化配置文件结构 ==============
+ensure_nft_include() {
+    local include='include "/etc/nftables.d/*.conf"'
+    if [[ ! -f "$MAIN_CONF" ]]; then
+        printf '%s\n' '#!/usr/sbin/nft -f' "$include" > "$MAIN_CONF" || return 1
+    elif ! grep -Eq '^[[:space:]]*include[[:space:]]+"/etc/nftables[.]d/[*][.]conf"' "$MAIN_CONF"; then
+        printf '\n%s\n' "$include" >> "$MAIN_CONF" || return 1
+    fi
+}
+
 init_conf() {
     mkdir -p "${CONF_DIR}" "${BACKUP_DIR}" 2>/dev/null || {
         err "无法创建配置目录 ${CONF_DIR}，请检查权限。"
@@ -966,18 +975,7 @@ init_conf() {
 LOGROTATE
     fi
 
-    if [[ ! -f "${MAIN_CONF}" ]]; then
-        cat > "${MAIN_CONF}" <<'NFTCONF'
-#!/usr/sbin/nft -f
-include "/etc/nftables.d/*.conf"
-NFTCONF
-        info "已创建 ${MAIN_CONF}（系统中不存在该文件）。"
-        log_action "创建 ${MAIN_CONF}"
-    elif ! grep -qF 'include "/etc/nftables.d/*.conf"' "${MAIN_CONF}" 2>/dev/null; then
-        echo 'include "/etc/nftables.d/*.conf"' >> "${MAIN_CONF}"
-        info "已在 ${MAIN_CONF} 中添加 include 指令。"
-        log_action "在 ${MAIN_CONF} 中添加 include 指令"
-    fi
+    ensure_nft_include || return 1
 
     if [[ ! -f "${CONF_FILE}" ]]; then
         write_conf_file || return 1
@@ -1823,196 +1821,153 @@ backup_dns_conf() {
     fi
 }
 
-# ============== 写出 DNS 转发 nftables 配置 ==============
-# DNAT 规则的目标 IP 由 sync_dns_to_nftset 动态生成并追加到此文件
-# 此函数只生成 table/set/chain 骨架结构
-write_dns_nft_conf() {
-    local local_ip
-    local_ip=$(get_local_ip)
-    [[ -z "$local_ip" ]] && local_ip="0.0.0.0"
+# 菜单、面板和定时器共用同一个生成器，持久化文件本身也能重复加载。
+install_dns_sync_program() {
+    ensure_python3 || return 1
+    local tmp
+    tmp=$(mktemp "${DNS_SET_SYNC_SCRIPT}.XXXXXX") || return 1
+    cat > "$tmp" <<'SYNC_SCRIPT' || return 1
+#!/usr/bin/env bash
+exec python3 - <<'DNS_PY'
+# One renderer for boot, panel, menu and timer. Only the dedicated DNS table is owned.
+import fcntl
+import ipaddress
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
-    local tmp_file="${DNS_CONF_FILE}.tmp.$$"
+ROOT = Path('/etc/nftables.d')
+USER = ROOT / 'dns-forward.rules'
+CONF = ROOT / 'dns-forward.conf'
+MARK = '# nft-forward DNS snapshot v2'
 
-    cat > "${tmp_file}" <<EOF
-#!/usr/sbin/nft -f
 
-# DNS 动态转发 - nftables 配置（骨架 + 动态规则）
-# 自动生成，请勿手动修改
-# 本机 IP: ${local_ip}
-# 注意: DNAT 规则由同步脚本根据域名解析动态生成，修改此文件会被覆盖
+def ipv4(value):
+    return str(ipaddress.IPv4Address(value))
 
-table ip port_forward_dns {
-EOF
 
-    if [[ ${#DNS_RULES[@]} -eq 0 ]]; then
-        cat >> "${tmp_file}" <<'EOF'
-}
-EOF
-        mv -f "${tmp_file}" "${DNS_CONF_FILE}" 2>/dev/null || {
-            err "无法写入 ${DNS_CONF_FILE}"
-            rm -f "${tmp_file}" 2>/dev/null || true
-            return 1
-        }
-        return 0
-    fi
+def local_ip():
+    route = subprocess.run(['ip', '-4', 'route', 'get', '1.1.1.1'], stdout=subprocess.PIPE, universal_newlines=True)
+    m = re.search(r'\bsrc\s+([0-9.]+)', route.stdout)
+    if m:
+        return ipv4(m.group(1))
+    for token in subprocess.check_output(['hostname', '-I'], universal_newlines=True).split():
+        if ':' not in token:
+            return ipv4(token)
+    raise ValueError('找不到本机 IPv4，保留原规则')
 
-    # 生成 set 定义（存储域名解析出的 IP）
-    local rule domain lport dport set_name
-    for rule in "${DNS_RULES[@]}"; do
-        IFS='|' read -r domain lport dport set_name <<< "$rule"
-        cat >> "${tmp_file}" <<EOF
-    set ${set_name} {
-        type ipv4_addr
-        size 65536
-        flags interval
-    }
-EOF
-    done
 
-    cat >> "${tmp_file}" <<'EOF'
+def resolve(host):
+    try:
+        return sorted({ipv4(row[4][0]) for row in socket.getaddrinfo(host, None, socket.AF_INET)})
+    except socket.gaierror:
+        return []
 
-    # --- PREROUTING (DNAT) ---
-    chain dns_prerouting {
-        type nat hook prerouting priority -100; policy accept;
-EOF
 
-    # DNAT 规则由 generate_dns_dnat_rules 生成并追加
-    # 格式: tcp dport <lport> dnat to <resolved_ip>:<dport>
+def render(source, previous):
+    lines = ['#!/usr/sbin/nft -f', MARK, 'add table ip port_forward_dns', 'delete table ip port_forward_dns']
+    sets, pre, post = [], [], []
+    ports, names, seen, destinations = set(), set(), set(), set()
+    cache, resolved = {}, {}
+    for host, value in re.findall(r'^# address ([a-z0-9.-]+) ([0-9.]+)$', previous, re.M):
+        cache.setdefault(host, set()).add(ipv4(value))
+    for row in source.splitlines():
+        row = row.strip()
+        if not row or row.startswith('#'):
+            continue
+        domain, listen, target, name = row.split('|')
+        domain = domain.lower()
+        if not re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,252}', domain) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', name):
+            raise ValueError('无效域名或 nft set 名称: ' + row)
+        if not all(re.fullmatch('[1-9][0-9]{0,4}', p) and int(p) <= 65535 for p in (listen, target)):
+            raise ValueError('无效端口: ' + row)
+        key = (domain, listen, target, name)
+        if key in seen:
+            continue
+        if listen in ports or name in names:
+            raise ValueError('入口端口或 set 名称冲突: ' + row)
+        ports.add(listen)
+        names.add(name)
+        seen.add(key)
+        if domain not in resolved:
+            ips = resolve(domain)
+            if not ips:
+                ips = sorted(cache.get(domain, ()))
+                if not ips and previous and MARK not in previous and re.search(r'\bdport\s+' + listen + r'\s+dnat\b', previous):
+                    raise ValueError('升级时域名解析失败，保留旧配置，请稍后重试: ' + domain)
+                print('DNS 暂不可用: %s，%s' % (domain, '沿用上次地址' if ips else '等待下次同步'), file=sys.stderr)
+            resolved[domain] = ips
+            lines.extend('# address %s %s' % (domain, ip) for ip in ips)
+        ips = resolved[domain]
+        elements = ' elements = { %s };' % ', '.join(ips) if ips else ''
+        sets.append('    set %s { type ipv4_addr; size 65536; flags interval;%s }' % (name, elements))
+        for ip in ips:
+            for proto in ('tcp', 'udp'):
+                pre.append('        %s dport %s dnat to %s:%s' % (proto, listen, ip, target))
+                destinations.add((ip, proto, target))
+    if sets:
+        src = local_ip() if destinations else None
+        for ip, proto, target in sorted(destinations):
+            post.append('        ip daddr %s %s dport %s ct status dnat snat to %s' % (ip, proto, target, src))
+        lines += ['table ip port_forward_dns {'] + sets
+        lines += ['    chain dns_prerouting { type nat hook prerouting priority -100; policy accept;'] + pre + ['    }']
+        lines += ['    chain dns_postrouting { type nat hook postrouting priority 100; policy accept;'] + post + ['    }', '}']
+    return '\n'.join(lines) + '\n'
 
-    cat >> "${tmp_file}" <<'EOF'
 
-    }
+def sync():
+    with (ROOT / '.dns-forward.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not USER.exists():
+            return
+        source = USER.read_text(encoding='utf-8')
+        previous = CONF.read_text(encoding='utf-8') if CONF.exists() else ''
+        text = render(source, previous)
+        with tempfile.NamedTemporaryFile(dir=str(ROOT), prefix='.dns-forward-', mode='w', encoding='utf-8', delete=False) as f:
+            tmp = f.name
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            subprocess.run(['nft', '-c', '-f', tmp], check=True)
+            if previous and MARK not in previous:
+                backup = ROOT / 'backups'
+                backup.mkdir(exist_ok=True)
+                shutil.copy2(str(CONF), str(backup / (Path(tmp).name + '.pre-v2.bak')))
+            if USER.read_text(encoding='utf-8') != source:
+                raise RuntimeError('同步期间规则已修改，请重试')
+            # A single Netlink batch replaces only this table, including stale sets.
+            subprocess.run(['nft', '-f', tmp], check=True)
+            if text != previous:
+                os.replace(tmp, str(CONF))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
-    # --- POSTROUTING (SNAT 回源) ---
-    chain dns_postrouting {
-        type nat hook postrouting priority 100; policy accept;
-EOF
 
-    # SNAT 规则也由 generate_dns_dnat_rules 动态追加
-
-    cat >> "${tmp_file}" <<'EOF'
-
-    }
-}
-EOF
-
-    mv -f "${tmp_file}" "${DNS_CONF_FILE}" 2>/dev/null || {
-        err "无法写入 ${DNS_CONF_FILE}"
-        rm -f "${tmp_file}" 2>/dev/null || true
-        return 1
-    }
-    return 0
-}
-
-# ============== 根据 set 中的 IP 动态生成 DNAT/SNAT 规则并重新加载 ==============
-generate_dns_dnat_rules() {
-    if [[ ${#DNS_RULES[@]} -eq 0 ]]; then
-        return 0
-    fi
-
-    local local_ip
-    local_ip=$(get_local_ip)
-    [[ -z "$local_ip" ]] && local_ip="0.0.0.0"
-
-    local tmp_file="${DNS_CONF_FILE}.tmp.$$"
-
-    cat > "${tmp_file}" <<EOF
-#!/usr/sbin/nft -f
-# DNS 动态转发 - 完整配置（含动态 DNAT 规则）
-# 自动生成，请勿手动修改
-# 本机 IP: ${local_ip}
-
-table ip port_forward_dns {
-EOF
-
-    # set 定义
-    local rule domain lport dport set_name
-    for rule in "${DNS_RULES[@]}"; do
-        IFS='|' read -r domain lport dport set_name <<< "$rule"
-        cat >> "${tmp_file}" <<EOF
-    set ${set_name} {
-        type ipv4_addr
-        size 65536
-        flags interval
-    }
-EOF
-    done
-
-    cat >> "${tmp_file}" <<'EOF'
-
-    chain dns_prerouting {
-        type nat hook prerouting priority -100; policy accept;
-EOF
-
-    # 为每条规则，从 set 中读取 IP 生成 DNAT
-    for rule in "${DNS_RULES[@]}"; do
-        IFS='|' read -r domain lport dport set_name <<< "$rule"
-
-        # 读取 set 中当前所有 IP
-        local resolved_ips
-        resolved_ips=$(nft list set ip port_forward_dns "${set_name}" 2>/dev/null \
-            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u) || true
-
-        if [[ -n "$resolved_ips" ]]; then
-            while IFS= read -r rip; do
-                [[ -z "$rip" ]] && continue
-                cat >> "${tmp_file}" <<EOF
-        # ${domain}:${lport} -> ${rip}:${dport}
-        tcp dport ${lport} dnat to ${rip}:${dport}
-        udp dport ${lport} dnat to ${rip}:${dport}
-EOF
-            done <<< "$resolved_ips"
-        else
-            # set 中没有 IP，写一条注释占位
-            cat >> "${tmp_file}" <<EOF
-        # ${domain}:${lport} -> [待解析:${dport}]
-EOF
-        fi
-    done
-
-    cat >> "${tmp_file}" <<'EOF'
-
-    }
-
-    chain dns_postrouting {
-        type nat hook postrouting priority 100; policy accept;
-EOF
-
-    # SNAT 回源规则
-    for rule in "${DNS_RULES[@]}"; do
-        IFS='|' read -r domain lport dport set_name <<< "$rule"
-
-        local resolved_ips
-        resolved_ips=$(nft list set ip port_forward_dns "${set_name}" 2>/dev/null \
-            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u) || true
-
-        if [[ -n "$resolved_ips" ]]; then
-            while IFS= read -r rip; do
-                [[ -z "$rip" ]] && continue
-                cat >> "${tmp_file}" <<EOF
-        # 回源: ${domain} -> ${rip}:${dport}
-        ip daddr ${rip} tcp dport ${dport} ct status dnat snat to ${local_ip}
-        ip daddr ${rip} udp dport ${dport} ct status dnat snat to ${local_ip}
-EOF
-            done <<< "$resolved_ips"
-        fi
-    done
-
-    cat >> "${tmp_file}" <<'EOF'
-
-    }
-}
-EOF
-
-    mv -f "${tmp_file}" "${DNS_CONF_FILE}" 2>/dev/null || {
-        err "无法写入 ${DNS_CONF_FILE}"
-        rm -f "${tmp_file}" 2>/dev/null || true
-        return 1
-    }
-    return 0
+if __name__ == '__main__':
+    try:
+        sync()
+    except Exception as exc:
+        sys.exit('DNS 同步失败: %s' % exc)
+DNS_PY
+SYNC_SCRIPT
+    chmod 755 "$tmp" && mv -f "$tmp" "$DNS_SET_SYNC_SCRIPT"
 }
 
-# ============== 写出 dnsmasq 配置 ==============
+sync_dns_to_nftset() {
+    install_dns_sync_program || return 1
+    ensure_nft_include || return 1
+    "$DNS_SET_SYNC_SCRIPT" || { err "DNS 同步失败，请检查上方错误和已保存的规则。"; return 1; }
+    systemctl enable nftables >/dev/null 2>&1 || warn "请检查 nftables 开机自启状态。"
+    info "DNS 转发已更新，持久化配置已同步。"
+}
+
 write_dnsmasq_conf() {
     mkdir -p "${DNSMASQ_CONF_DIR}" 2>/dev/null || {
         err "无法创建目录 ${DNSMASQ_CONF_DIR}"
@@ -2125,227 +2080,8 @@ firewall_open_dns_port() {
 }
 
 # ============== 同步 DNS 到 nftables set 并重新生成 DNAT 规则 ==============
-sync_dns_to_nftset() {
-    if [[ ${#DNS_RULES[@]} -eq 0 ]]; then
-        info "没有 DNS 转发规则，无需同步。"
-        return 0
-    fi
-
-    echo ""
-    info "开始 DNS 解析并同步到 nftables set..."
-
-    local rule domain lport dport set_name
-    local resolved_ips old_ips
-    local changed=false
-
-    for rule in "${DNS_RULES[@]}"; do
-        IFS='|' read -r domain lport dport set_name <<< "$rule"
-
-        # 确保 set 存在（先尝试加载，再检查）
-        if ! nft list set ip port_forward_dns "${set_name}" &>/dev/null 2>&1; then
-            # set 不存在，先确保配置文件存在且加载
-            if [[ ! -f "${DNS_CONF_FILE}" ]]; then
-                warn "DNS 配置文件不存在，正在生成..."
-                write_dns_nft_conf || { warn "生成 DNS 配置失败，跳过 ${domain}"; continue; }
-            fi
-            local nft_err
-            nft_err=$(nft -f "${DNS_CONF_FILE}" 2>&1)
-            if [[ $? -ne 0 ]]; then
-                warn "加载 DNS 配置失败: ${DNS_CONF_FILE}"
-                warn "错误详情: ${nft_err}"
-                warn "尝试跳过...（可手动运行: nft -f ${DNS_CONF_FILE}）"
-                continue
-            fi
-        fi
-
-        # 解析域名
-        resolved_ips=$(getent hosts "${domain}" 2>/dev/null | awk '{print $1}' | sort -u) || true
-
-        if [[ -z "$resolved_ips" ]]; then
-            warn "无法解析域名: ${domain}"
-            continue
-        fi
-
-        # 获取当前 set 中的旧 IP
-        old_ips=$(nft list set ip port_forward_dns "${set_name}" 2>/dev/null \
-            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u) || old_ips=""
-
-        # 差量计算
-        local new_ips removed_ips
-        new_ips=$(comm -13 <(echo "$old_ips") <(echo "$resolved_ips") 2>/dev/null) || new_ips=""
-        removed_ips=$(comm -23 <(echo "$old_ips") <(echo "$resolved_ips") 2>/dev/null) || removed_ips=""
-
-        # 移除已不在 DNS 记录中的 IP
-        if [[ -n "$removed_ips" ]]; then
-            while IFS= read -r ip; do
-                [[ -z "$ip" ]] && continue
-                [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-                nft delete element ip port_forward_dns "${set_name}" "{ ${ip} }" 2>/dev/null || true
-            done <<< "$removed_ips"
-            printf "  \033[33m[-]\033[0m ${domain}: 移除 %s\n" "$(echo "$removed_ips" | tr '\n' ' ')"
-            changed=true
-        fi
-
-        # 添加新解析出的 IP
-        if [[ -n "$new_ips" ]]; then
-            local ip_list
-            ip_list=$(echo "$new_ips" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | tr '\n' ',' | sed 's/,$//')
-            if [[ -n "$ip_list" ]]; then
-                nft add element ip port_forward_dns "${set_name}" "{ ${ip_list} }" 2>/dev/null
-                printf "  \033[32m[+]\033[0m ${domain}: 添加 %s\n" "$ip_list"
-                changed=true
-            fi
-        fi
-
-        printf "  \033[36m[*]\033[0m ${domain}:${lport} -> [解析IP]:${dport}  IPs: %s\n" "$(echo "$resolved_ips" | tr '\n' ' ' | sed 's/ $//')"
-        log_action "DNS sync: ${domain}:${lport} -> :${dport} [$(echo "$resolved_ips" | tr '\n' ',')]"
-    done
-
-    if $changed; then
-        # IP 有变化，重新生成 DNAT 规则并加载
-        info "IP 发生变化，正在重新生成 DNAT 规则..."
-        if generate_dns_dnat_rules; then
-            nft -f "${DNS_CONF_FILE}" 2>/dev/null && {
-                info "DNAT 规则已更新。"
-            } || {
-                warn "重新加载 DNAT 规则失败，可手动运行: nft -f ${DNS_CONF_FILE}"
-            }
-        fi
-    else
-        info "DNS 解析无变化（所有 IP 均已存在）。"
-    fi
-}
-
-# ============== 重载 DNS nftables 配置 ==============
-reload_dns_rules() {
-    nft flush table ip port_forward_dns 2>/dev/null || true
-    nft delete table ip port_forward_dns 2>/dev/null || true
-    if [[ -f "${DNS_CONF_FILE}" ]] && ! nft -f "${DNS_CONF_FILE}"; then
-        err "加载 DNS nftables 配置失败。"
-        return 1
-    fi
-    return 0
-}
-
-# ============== 安装 DNS 定时同步服务 ==============
 install_dns_sync_timer() {
-    cat > "${DNS_SET_SYNC_SCRIPT}" <<'SYNC_SCRIPT'
-#!/usr/bin/env bash
-# DNS -> nftables set 同步 + DNAT 规则动态生成（自动生成）
-# 用法: dns-nft-sync.sh
-
-CONF_USER="/etc/nftables.d/dns-forward.rules"
-CONF_NFT="/etc/nftables.d/dns-forward.conf"
-LOG="/var/log/nft-dns-sync.log"
-
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG" 2>/dev/null || true; }
-
-[[ ! -f "$CONF_USER" ]] && exit 0
-
-local_ip=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[0-9.]+' | head -1) || local_ip="127.0.0.1"
-
-# 第一遍：更新 set 中的 IP
-changed=0
-while IFS='|' read -r domain lport dport set_name; do
-    [[ "$domain" =~ ^[[:space:]]*# ]] && continue
-    [[ -z "$domain" ]] && continue
-
-    resolved=$(getent hosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u) || continue
-    [[ -z "$resolved" ]] && { log "failed to resolve: $domain"; continue; }
-
-    # 确保 set 存在
-    nft list set ip port_forward_dns "${set_name}" &>/dev/null 2>&1 || {
-        nft -f "${CONF_NFT}" 2>/dev/null
-    }
-
-    old=$(nft list set ip port_forward_dns "${set_name}" 2>/dev/null \
-        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u) || old=""
-
-    # 差量更新 set
-    for ip in $resolved; do
-        [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-        if ! echo "$old" | grep -qF "$ip"; then
-            nft add element ip port_forward_dns "${set_name}" "{ ${ip} }" 2>/dev/null || true
-            changed=1
-            log "added $ip to $set_name ($domain)"
-        fi
-    done
-
-    # 移除不再解析到的旧 IP
-    if [[ -n "$old" ]]; then
-        while IFS= read -r old_ip; do
-            [[ -z "$old_ip" ]] && continue
-            if ! echo "$resolved" | grep -qF "$old_ip"; then
-                nft delete element ip port_forward_dns "${set_name}" "{ ${old_ip} }" 2>/dev/null || true
-                changed=1
-                log "removed $old_ip from $set_name ($domain)"
-            fi
-        done <<< "$old"
-    fi
-done < "$CONF_USER"
-
-# 第二遍：如果有 IP 变化，重新生成 DNAT 规则并重载
-if [[ "$changed" -eq 1 ]]; then
-    tmp="${CONF_NFT}.tmp.$$"
-    {
-        echo "#!/usr/sbin/nft -f"
-        echo "# DNS 动态转发 - 自动生成 $(date '+%Y-%m-%d %H:%M:%S')"
-        echo "# 本机 IP: ${local_ip}"
-        echo ""
-        echo "table ip port_forward_dns {"
-
-        # set 定义
-        while IFS='|' read -r domain lport dport set_name; do
-            [[ "$domain" =~ ^[[:space:]]*# ]] && continue
-            [[ -z "$domain" ]] && continue
-            echo "    set ${set_name} { type ipv4_addr; size 65536; flags interval; }"
-        done < "$CONF_USER"
-
-        echo ""
-        echo "    chain dns_prerouting { type nat hook prerouting priority -100; policy accept;"
-
-        # DNAT 规则
-        while IFS='|' read -r domain lport dport set_name; do
-            [[ "$domain" =~ ^[[:space:]]*# ]] && continue
-            [[ -z "$domain" ]] && continue
-            ips=$(nft list set ip port_forward_dns "${set_name}" 2>/dev/null \
-                | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u) || continue
-            for rip in $ips; do
-                echo "        tcp dport ${lport} dnat to ${rip}:${dport}"
-                echo "        udp dport ${lport} dnat to ${rip}:${dport}"
-            done
-        done < "$CONF_USER"
-
-        echo ""
-        echo "    }"
-        echo ""
-        echo "    chain dns_postrouting { type nat hook postrouting priority 100; policy accept;"
-
-        # SNAT 规则
-        while IFS='|' read -r domain lport dport set_name; do
-            [[ "$domain" =~ ^[[:space:]]*# ]] && continue
-            [[ -z "$domain" ]] && continue
-            ips=$(nft list set ip port_forward_dns "${set_name}" 2>/dev/null \
-                | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u) || continue
-            for rip in $ips; do
-                echo "        ip daddr ${rip} tcp dport ${dport} ct status dnat snat to ${local_ip}"
-                echo "        ip daddr ${rip} udp dport ${dport} ct status dnat snat to ${local_ip}"
-            done
-        done < "$CONF_USER"
-
-        echo ""
-        echo "    }"
-        echo "}"
-    } > "$tmp"
-
-    mv -f "$tmp" "${CONF_NFT}" 2>/dev/null && {
-        nft -f "${CONF_NFT}" 2>/dev/null
-        log "DNAT rules regenerated and reloaded"
-    }
-fi
-SYNC_SCRIPT
-
-    chmod +x "${DNS_SET_SYNC_SCRIPT}"
+    install_dns_sync_program || return 1
 
     cat > "/etc/systemd/system/${DNS_SET_SYNC_SERVICE}" <<EOF
 [Unit]
@@ -2508,8 +2244,7 @@ do_add_dns_forward() {
     write_dnsmasq_conf || true
     install_dnsmasq || true
     firewall_open_dns_port "$lport"
-    write_dns_nft_conf && reload_dns_rules || { err "规则已保存，但 DNS 规则加载失败"; return 1; }
-    sync_dns_to_nftset
+    sync_dns_to_nftset || return 1
 
     if [[ ! -f "/etc/systemd/system/${DNS_SET_SYNC_TIMER}" ]]; then
         read -rp "是否安装定时同步服务（每5分钟自动刷新 IP）？[Y/n]: " ans_timer
@@ -2617,11 +2352,10 @@ do_delete_dns_forward() {
     DNS_RULES=("${DNS_RULES[@]}")
 
     write_dns_user_conf || { err "写入配置文件失败"; return 1; }
-    nft delete set ip port_forward_dns "${set_name}" 2>/dev/null || true
+    sync_dns_to_nftset || return 1
     write_dnsmasq_conf || true
     systemctl restart dnsmasq 2>/dev/null || true
-    write_dns_nft_conf || true
-    reload_dns_rules || true
+
 
     if [[ ${#DNS_RULES[@]} -eq 0 ]]; then
         systemctl stop "${DNS_SET_SYNC_TIMER}" 2>/dev/null || true
@@ -2641,7 +2375,7 @@ do_sync_dns_now() {
         info "没有 DNS 转发规则。"
         return
     fi
-    sync_dns_to_nftset
+    sync_dns_to_nftset || return 1
 }
 
 # ============== DNS 转发子菜单 ==============
@@ -2769,6 +2503,12 @@ install_panel() {
     ensure_python3 || return 1
 
     mkdir -p "${CONF_DIR}" "${BACKUP_DIR}" 2>/dev/null || true
+    # 更新时替换现有定时器所用脚本，立即迁移旧 DNS 快照，不需要重新添加规则。
+    if [[ -f "$DNS_USER_CONF" ]]; then
+        sync_dns_to_nftset || return 1
+    else
+        install_dns_sync_program || return 1
+    fi
 
     cat > "${PANEL_BIN}" <<'PY'
 #!/usr/bin/env python3
@@ -3008,7 +2748,7 @@ def load_dns_rules():
 
 def write_dns_user_rules(rules):
     ensure_persistence()
-    tmp = DNS_USER_CONF + ".tmp.%d" % os.getpid()
+    tmp = DNS_USER_CONF + ".tmp." + secrets.token_hex(12)
     with open(tmp, "w", encoding="utf-8") as f:
         for r in rules:
             name = safe_name(r.get("name"))
@@ -3017,154 +2757,12 @@ def write_dns_user_rules(rules):
             f.write("%s|%s|%s|%s\n" % (r["domain"], r["lport"], r["dport"], r["set_name"]))
     os.replace(tmp, DNS_USER_CONF)
 
-def resolve_domain(domain):
-    try:
-        out = sh(["getent", "hosts", domain]).stdout
-    except OSError:
-        return []
-    ips = []
-    for token in out.split():
-        if valid_ip(token) and token not in ips:
-            ips.append(token)
-    return ips
-
-def write_dns_nft(rules):
-    ensure_persistence()
-    if not rules:
-        try:
-            os.remove(DNS_CONF_FILE)
-        except FileNotFoundError:
-            pass
-        return
-    local_ip = get_local_ip()
-    tmp = DNS_CONF_FILE + ".tmp.%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("#!/usr/sbin/nft -f\n")
-        f.write("# DNS 动态转发 - 面板生成\n")
-        f.write("table ip %s {\n" % DNS_TABLE)
-        for r in rules:
-            f.write("    set %s { type ipv4_addr; size 65536; flags interval; }\n" % r["set_name"])
-        f.write("\n    chain dns_prerouting { type nat hook prerouting priority -100; policy accept;\n")
-        for r in rules:
-            for ip in resolve_domain(r["domain"]):
-                f.write("        # %s:%s -> %s:%s\n" % (r["domain"], r["lport"], ip, r["dport"]))
-                f.write("        tcp dport %s dnat to %s:%s\n" % (r["lport"], ip, r["dport"]))
-                f.write("        udp dport %s dnat to %s:%s\n" % (r["lport"], ip, r["dport"]))
-        f.write("    }\n\n")
-        f.write("    chain dns_postrouting { type nat hook postrouting priority 100; policy accept;\n")
-        for r in rules:
-            for ip in resolve_domain(r["domain"]):
-                f.write("        ip daddr %s tcp dport %s ct status dnat snat to %s\n" % (ip, r["dport"], local_ip))
-                f.write("        ip daddr %s udp dport %s ct status dnat snat to %s\n" % (ip, r["dport"], local_ip))
-        f.write("    }\n}\n")
-    os.replace(tmp, DNS_CONF_FILE)
-
-DNS_SYNC_SCRIPT_CONTENT = r"""#!/usr/bin/env bash
-# DNS -> nftables set sync + DNAT rule refresh (auto-generated by nft-forward-panel)
-# usage: dns-nft-sync.sh
-
-CONF_USER="/etc/nftables.d/dns-forward.rules"
-CONF_NFT="/etc/nftables.d/dns-forward.conf"
-LOG="/var/log/nft-dns-sync.log"
-
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG" 2>/dev/null || true; }
-
-[[ ! -f "$CONF_USER" ]] && exit 0
-
-local_ip=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[0-9.]+' | head -1) || local_ip="127.0.0.1"
-
-changed=0
-while IFS='|' read -r domain lport dport set_name; do
-    [[ "$domain" =~ ^[[:space:]]*# ]] && continue
-    [[ -z "$domain" ]] && continue
-
-    resolved=$(getent hosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u) || continue
-    [[ -z "$resolved" ]] && { log "failed to resolve: $domain"; continue; }
-
-    nft list set ip port_forward_dns "${set_name}" &>/dev/null 2>&1 || {
-        nft -f "${CONF_NFT}" 2>/dev/null
-    }
-
-    old=$(nft list set ip port_forward_dns "${set_name}" 2>/dev/null \
-        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u) || old=""
-
-    for ip in $resolved; do
-        [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-        if ! echo "$old" | grep -qF "$ip"; then
-            nft add element ip port_forward_dns "${set_name}" "{ ${ip} }" 2>/dev/null || true
-            changed=1
-            log "added $ip to $set_name ($domain)"
-        fi
-    done
-
-    if [[ -n "$old" ]]; then
-        while IFS= read -r old_ip; do
-            [[ -z "$old_ip" ]] && continue
-            if ! echo "$resolved" | grep -qF "$old_ip"; then
-                nft delete element ip port_forward_dns "${set_name}" "{ ${old_ip} }" 2>/dev/null || true
-                changed=1
-                log "removed $old_ip from $set_name ($domain)"
-            fi
-        done <<< "$old"
-    fi
-done < "$CONF_USER"
-
-if [[ "$changed" -eq 1 ]]; then
-    tmp="${CONF_NFT}.tmp.$$"
-    {
-        echo "#!/usr/sbin/nft -f"
-        echo "# DNS dynamic forward - auto-generated $(date '+%Y-%m-%d %H:%M:%S')"
-        echo "# local IP: ${local_ip}"
-        echo ""
-        echo "table ip port_forward_dns {"
-
-        while IFS='|' read -r domain lport dport set_name; do
-            [[ "$domain" =~ ^[[:space:]]*# ]] && continue
-            [[ -z "$domain" ]] && continue
-            echo "    set ${set_name} { type ipv4_addr; size 65536; flags interval; }"
-        done < "$CONF_USER"
-
-        echo ""
-        echo "    chain dns_prerouting { type nat hook prerouting priority -100; policy accept;"
-
-        while IFS='|' read -r domain lport dport set_name; do
-            [[ "$domain" =~ ^[[:space:]]*# ]] && continue
-            [[ -z "$domain" ]] && continue
-            ips=$(nft list set ip port_forward_dns "${set_name}" 2>/dev/null \
-                | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u) || continue
-            for rip in $ips; do
-                echo "        tcp dport ${lport} dnat to ${rip}:${dport}"
-                echo "        udp dport ${lport} dnat to ${rip}:${dport}"
-            done
-        done < "$CONF_USER"
-
-        echo ""
-        echo "    }"
-        echo ""
-        echo "    chain dns_postrouting { type nat hook postrouting priority 100; policy accept;"
-
-        while IFS='|' read -r domain lport dport set_name; do
-            [[ "$domain" =~ ^[[:space:]]*# ]] && continue
-            [[ -z "$domain" ]] && continue
-            ips=$(nft list set ip port_forward_dns "${set_name}" 2>/dev/null \
-                | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u) || continue
-            for rip in $ips; do
-                echo "        ip daddr ${rip} tcp dport ${dport} ct status dnat snat to ${local_ip}"
-                echo "        ip daddr ${rip} udp dport ${dport} ct status dnat snat to ${local_ip}"
-            done
-        done < "$CONF_USER"
-
-        echo ""
-        echo "    }"
-        echo "}"
-    } > "$tmp"
-
-    mv -f "$tmp" "${CONF_NFT}" 2>/dev/null && {
-        nft -f "${CONF_NFT}" 2>/dev/null
-        log "DNAT rules regenerated and reloaded"
-    }
-fi
-"""
+def sync_dns_snapshot():
+    result = sh([DNS_SYNC_SCRIPT])
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "DNS 转发同步失败")
+    if result.stderr:
+        log(result.stderr.strip())
 
 DNS_SYNC_SERVICE_CONTENT = """[Unit]
 Description=DNS -> nftables set sync
@@ -3195,9 +2793,7 @@ WantedBy=timers.target
 
 def ensure_dns_sync_timer():
     try:
-        with open(DNS_SYNC_SCRIPT, "w", encoding="utf-8") as f:
-            f.write(DNS_SYNC_SCRIPT_CONTENT)
-        os.chmod(DNS_SYNC_SCRIPT, 0o755)
+        # 安装器负责更新同步程序，此处只管理 systemd。
         need_reload = False
         if not os.path.exists(DNS_SYNC_SERVICE_FILE):
             with open(DNS_SYNC_SERVICE_FILE, "w", encoding="utf-8") as f:
@@ -3210,7 +2806,7 @@ def ensure_dns_sync_timer():
         if need_reload:
             sh(["systemctl", "daemon-reload"])
         sh(["systemctl", "enable", "--now", DNS_SYNC_TIMER_NAME])
-        sh([DNS_SYNC_SCRIPT])
+
         log("dns sync timer ensured")
     except OSError as e:
         log("failed to ensure dns sync timer: %s" % e)
@@ -3222,6 +2818,7 @@ def disable_dns_sync_timer():
         pass
 
 def reload_nft():
+    # 仅重载普通 IP 转发；DNS 由同步程序以独立事务替换。
     results = []
     if os.path.exists(CONF_FILE):
         sh(["nft", "flush", "table", "ip", TABLE_NAME])
@@ -3231,14 +2828,7 @@ def reload_nft():
     else:
         sh(["nft", "flush", "table", "ip", TABLE_NAME])
         sh(["nft", "delete", "table", "ip", TABLE_NAME])
-    if os.path.exists(DNS_CONF_FILE):
-        sh(["nft", "flush", "table", "ip", DNS_TABLE])
-        sh(["nft", "delete", "table", "ip", DNS_TABLE])
-        r = sh(["nft", "-f", DNS_CONF_FILE])
-        results.append(("dns", r.returncode, r.stderr))
-    else:
-        sh(["nft", "flush", "table", "ip", DNS_TABLE])
-        sh(["nft", "delete", "table", "ip", DNS_TABLE])
+
     bad = [x for x in results if x[1] != 0]
     if bad:
         raise RuntimeError("; ".join("%s: %s" % (name, err.strip()) for name, _, err in bad))
@@ -3338,7 +2928,11 @@ def import_rules_data(data):
     backup(CONF_FILE); backup(DNS_USER_CONF)
     write_rules(clean_ports)
     write_dns_user_rules(clean_dns)
-    write_dns_nft(clean_dns)
+    sync_dns_snapshot()
+    if clean_dns:
+        ensure_dns_sync_timer()
+    else:
+        disable_dns_sync_timer()
     reload_nft()
     for r in clean_ports:
         open_firewall_port(r["lport"], r["dip"], r["dport"])
@@ -3412,7 +3006,7 @@ table{width:100%;border-collapse:separate;border-spacing:0 10px;padding:0 14px 1
 </style></head><body><div class="shell"><header class="topbar"><div class="brand"><div class="mark">N</div><span>nftables &#x8f6c;&#x53d1;&#x9762;&#x677f;</span></div><div class="topmeta"><span id="last">&#x6b63;&#x5728;&#x52a0;&#x8f7d;</span><button class="ghost small" id="logoutBtn">&#x9000;&#x51fa;&#x767b;&#x5f55;</button></div></header>
 <main class="wrap"><div class="toolbar"><div class="title"><h1>&#x8f6c;&#x53d1;&#x89c4;&#x5219;&#x63a7;&#x5236;&#x53f0;</h1><p>&#x7ba1;&#x7406; nftables &#x8f6c;&#x53d1;&#x89c4;&#x5219;&#x4e0e;&#x91cd;&#x8f7d;&#x72b6;&#x6001;&#x3002;</p></div><div class="actions"><button class="ghost" id="refreshBtn">&#x5237;&#x65b0;</button><button class="ghost" id="exportBtn">&#x5bfc;&#x51fa;</button><button class="ghost" id="importBtn">&#x5bfc;&#x5165;</button><button class="secondary" id="reloadBtn">&#x91cd;&#x8f7d; nft</button><input id="importFile" type="file" accept="application/json,.json" style="display:none"></div></div>
 <div class="status-grid"><div class="metric"><div class="label">nftables</div><div class="value" id="nftState">-</div><div class="hint">&#x7cfb;&#x7edf;&#x670d;&#x52a1;&#x72b6;&#x6001;</div></div><div class="metric"><div class="label">Web &#x9762;&#x677f;</div><div class="value" id="panelState">-</div><div class="hint">&#x9762;&#x677f;&#x670d;&#x52a1;</div></div><div class="metric"><div class="label">&#x666e;&#x901a;&#x8f6c;&#x53d1;</div><div class="value" id="portCount">0</div><div class="hint">DNAT &#x89c4;&#x5219;&#x6570;&#x91cf;</div></div><div class="metric"><div class="label">DNS &#x8f6c;&#x53d1;</div><div class="value" id="dnsCount">0</div><div class="hint">&#x57df;&#x540d;&#x89c4;&#x5219;&#x6570;&#x91cf;</div></div></div>
-<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.1</span></p></section>
+<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.2</span></p></section>
 <section class="panel"><div class="panel-head"><h2>&#x89c4;&#x5219;&#x5217;&#x8868;</h2><span class="badge blue" id="totalBadge">0 &#x6761;</span></div><div class="panel-body"><div id="allRules"></div></div></section></div></main></div>
 <script>
 const $=id=>document.getElementById(id);let editPort=null;let editDns=null;
@@ -3634,8 +3228,12 @@ class Handler(BaseHTTPRequestHandler):
 
                 set_name = unique_set_name("dns_" + lport, dns_rules)
                 dns_rules.append({"name": name, "domain": target, "lport": lport, "dport": dport, "set_name": set_name})
-                backup(CONF_FILE); backup(DNS_USER_CONF)
-                write_rules(port_rules); write_dns_user_rules(dns_rules); write_dns_nft(dns_rules); reload_nft(); open_firewall_port(lport)
+                backup(DNS_USER_CONF)
+                write_dns_user_rules(dns_rules)
+                sync_dns_snapshot()
+                if removed:
+                    backup(CONF_FILE); write_rules(port_rules); reload_nft()
+                open_firewall_port(lport)
                 ensure_dns_sync_timer()
                 if old_lport != lport:
                     for r in removed:
@@ -3659,7 +3257,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("入口端口 %s 已使用，请更换入口端口或编辑已有规则" % lport)
                 name = safe_name(data.get("name", (old_rule or {}).get("name")))
                 rules.append({"name": name, "domain": domain, "lport": lport, "dport": dport, "set_name": set_name})
-                backup(DNS_USER_CONF); write_dns_user_rules(rules); write_dns_nft(rules); reload_nft(); open_firewall_port(lport)
+                backup(DNS_USER_CONF); write_dns_user_rules(rules); sync_dns_snapshot(); open_firewall_port(lport)
                 ensure_dns_sync_timer()
                 if old_rule and old_rule.get("lport") != lport:
                     close_firewall_port(old_rule["lport"])
@@ -3667,7 +3265,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.ok({"status": "ok"})
             elif self.path == "/api/reload":
                 dns_rules = load_dns_rules()
-                write_dns_nft(dns_rules)
+                sync_dns_snapshot()
                 reload_nft()
                 if dns_rules:
                     ensure_dns_sync_timer()
@@ -3702,7 +3300,7 @@ class Handler(BaseHTTPRequestHandler):
                 rules = load_dns_rules()
                 idx = dns_rule_index(rules, key)
                 old_rule = rules.pop(idx)
-                backup(DNS_USER_CONF); write_dns_user_rules(rules); write_dns_nft(rules); reload_nft()
+                backup(DNS_USER_CONF); write_dns_user_rules(rules); sync_dns_snapshot()
                 if rules:
                     ensure_dns_sync_timer()
                 else:
