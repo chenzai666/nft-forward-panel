@@ -2514,6 +2514,7 @@ install_panel() {
 #!/usr/bin/env python3
 import base64
 import html
+import ipaddress
 import json
 import os
 import re
@@ -2522,6 +2523,8 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
+import tempfile
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2662,7 +2665,71 @@ def ensure_dirs():
     os.makedirs(CONF_DIR, exist_ok=True)
     os.makedirs(BACKUP_DIR, exist_ok=True)
 
+ACCESS_FILE = os.path.join(CONF_DIR, 'panel-access.json')
 NOTICE_FILE = os.path.join(CONF_DIR, 'panel-notice.json')
+
+
+def access_networks(entries):
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 256:
+        raise ValueError('白名单需包含 1–256 个 IP 或网段')
+    networks = []
+    for entry in entries:
+        if not isinstance(entry, str) or '%' in entry:
+            raise ValueError('无效的 IP 或网段')
+        network = ipaddress.ip_network(entry, strict=True)
+        if network.prefixlen == 0:
+            raise ValueError('请填写具体网段；允许所有来源请关闭白名单')
+        networks.append(network)
+    return tuple(dict.fromkeys(networks))
+
+
+def access_config():
+    try:
+        with open(ACCESS_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return 'off', ()
+    if not isinstance(data, dict) or data.get('mode') not in ('direct', 'proxy'):
+        raise ValueError('访问白名单文件无效')
+    return data['mode'], access_networks(data.get('allow'))
+
+
+def panel_access_cli(args):
+    if args == ['show']:
+        mode, nets = access_config()
+        print({'off': '未启用（仍需登录）', 'direct': '直连', 'proxy': '本机 Nginx 反代'}[mode])
+        for net in nets:
+            print('  ' + str(net))
+    elif args == ['off']:
+        try:
+            os.unlink(ACCESS_FILE)
+        except FileNotFoundError:
+            pass
+    elif len(args) == 1 and args[0] in ('direct', 'proxy'):
+        line = sys.stdin.readline(16385)
+        if len(line) > 16384:
+            raise ValueError('白名单输入过长')
+        entries = re.split(r'[\s,，]+', line.strip())
+        nets = access_networks(entries)
+        fd, tmp = tempfile.mkstemp(prefix='.panel-access-', dir=CONF_DIR)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump({'mode': args[0], 'allow': [str(n) for n in nets]}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, ACCESS_FILE)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    else:
+        raise ValueError('用法: nft-forward-panel --access show|off|direct|proxy')
+
+
+def access_ip(value):
+    if '%' in value:
+        raise ValueError('IP 格式无效')
+    address = ipaddress.ip_address(value)
+    return getattr(address, 'ipv4_mapped', None) or address
 
 
 def load_notice():
@@ -3060,7 +3127,7 @@ table{width:100%;border-collapse:separate;border-spacing:0 10px;padding:0 14px 1
 <footer><button type="button" class="danger" id="noticeRemove" hidden>撤下公告</button><button type="button" class="ghost" id="noticeCancel">取消</button><button id="noticeSave" type="submit">发布公告</button></footer>
 </form></dialog>
 <div class="status-grid"><div class="metric"><div class="label">nftables</div><div class="value" id="nftState">-</div><div class="hint">&#x7cfb;&#x7edf;&#x670d;&#x52a1;&#x72b6;&#x6001;</div></div><div class="metric"><div class="label">Web &#x9762;&#x677f;</div><div class="value" id="panelState">-</div><div class="hint">&#x9762;&#x677f;&#x670d;&#x52a1;</div></div><div class="metric"><div class="label">&#x666e;&#x901a;&#x8f6c;&#x53d1;</div><div class="value" id="portCount">0</div><div class="hint">DNAT &#x89c4;&#x5219;&#x6570;&#x91cf;</div></div><div class="metric"><div class="label">DNS &#x8f6c;&#x53d1;</div><div class="value" id="dnsCount">0</div><div class="hint">&#x57df;&#x540d;&#x89c4;&#x5219;&#x6570;&#x91cf;</div></div></div>
-<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.3</span></p></section>
+<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.4</span></p></section>
 <section class="panel"><div class="panel-head"><h2>&#x89c4;&#x5219;&#x5217;&#x8868;</h2><span class="badge blue" id="totalBadge">0 &#x6761;</span></div><div class="panel-body"><div id="allRules"></div></div></section></div></main></div>
 <script>
 const $=id=>document.getElementById(id);let editPort=null;let editDns=null;
@@ -3129,6 +3196,26 @@ $('logoutBtn').addEventListener('click',async()=>{try{await fetch('/api/logout',
 </script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        try:
+            mode, networks = access_config()
+            address = access_ip(self.client_address[0])
+            if mode == 'proxy':
+                # Trust only the local proxy's overwritten, single-valued header.
+                forwarded = self.headers.get_all('X-Real-IP', [])
+                if not address.is_loopback or len(forwarded) != 1:
+                    raise PermissionError
+                address = access_ip(forwarded[0].strip())
+            if mode != 'off' and not any(address in net for net in networks):
+                raise PermissionError
+        except (OSError, ValueError):
+            self.fail(HTTPStatus.FORBIDDEN, '面板访问受限，请在 VPS 菜单检查 IP 白名单')
+            return False
+        self.visitor_ip = str(address)
+        return True
+
     timeout = 30
 
     def ok(self, data):
@@ -3142,6 +3229,7 @@ class Handler(BaseHTTPRequestHandler):
     def fail(self, code, message):
         raw = json.dumps({"error": str(message)}, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -3198,7 +3286,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def handle_login(self):
-        ip = self.client_address[0]
+        ip = self.visitor_ip
         now = time.time()
         count, until = LOGIN_FAILS.get(ip, (0, 0))
         if until > now and count >= 5:
@@ -3423,6 +3511,12 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ['--access']:
+        try:
+            panel_access_cli(sys.argv[2:])
+        except (OSError, ValueError) as e:
+            sys.exit('访问白名单：' + str(e))
+        sys.exit(0)
     ensure_dirs()
     if load_dns_rules():
         ensure_dns_sync_timer()
@@ -3668,6 +3762,44 @@ update_panel_tls() {
     fi
 }
 
+update_panel_access() {
+    if [[ ! -x "$PANEL_BIN" ]] || ! grep -Fq 'def panel_access_cli(' "$PANEL_BIN"; then
+        err "请先用 Web 面板菜单 [1] 安装或更新面板。"
+        return 1
+    fi
+    info "当前访问白名单："
+    "$PANEL_BIN" --access show || warn "配置读取失败，可在此重新设置或关闭。"
+    echo "  1) 直连：按连接来源 IP 检查，无需 Nginx"
+    echo "  2) 本机 Nginx / 宝塔反代：按真实来源 IP 检查"
+    echo "  3) 关闭白名单（仍需登录）"
+    echo "  0) 返回"
+    local choice mode entries
+    read -rp "请选择 [0-3]: " choice || return 0
+    case "$choice" in
+        1) mode=direct ;;
+        2)
+            mode=proxy
+            echo '先在本机 Nginx 代理配置确认 proxy_set_header X-Real-IP $remote_addr; 并关闭代理缓存。'
+            echo '后端须指向本机回环地址；若还有 CDN 或上级代理，先确认 Nginx 已获得真实客户端 IP。'
+            ;;
+        3)
+            "$PANEL_BIN" --access off || return 1
+            info "已关闭 IP 白名单；仍需正常登录。"
+            return 0 ;;
+        0|'') return 0 ;;
+        *) err "无效选择。"; return 1 ;;
+    esac
+    echo '请输入允许访问的客户端 IP 或 CIDR，用空格或逗号分隔。先包含你浏览器的出口 IP。'
+    read -rp "白名单（留空取消）: " entries || return 0
+    [[ -n "$entries" ]] || return 0
+    if printf '%s\n' "$entries" | "$PANEL_BIN" --access "$mode"; then
+        info "白名单已即时生效。如果打不开面板，可回到这里选择 [3] 恢复。"
+    else
+        err "保存失败，原配置保持不变。"
+        return 1
+    fi
+}
+
 do_panel_menu() {
     while true; do
         echo ""
@@ -3681,8 +3813,9 @@ do_panel_menu() {
         echo "  5) 配置监听 IP / HTTPS 证书"
         echo "  6) 查看面板状态"
         echo "  7) 返回主菜单"
+        echo "  8) 设置面板访问 IP 白名单"
         echo "========================================"
-        read -rp "请选择操作 [1-7]: " panel_choice
+        read -rp "请选择操作 [1-8]: " panel_choice
 
         case "$panel_choice" in
             1) install_panel ;;
@@ -3692,7 +3825,8 @@ do_panel_menu() {
             5) update_panel_tls ;;
             6) systemctl status "${PANEL_SERVICE}" --no-pager || true ;;
             7) break ;;
-            *) err "无效选择，请输入 1-7。" ;;
+            8) update_panel_access ;;
+            *) err "无效选择，请输入 1-8。" ;;
         esac
     done
 }
