@@ -3812,8 +3812,8 @@ do_panel_menu() {
         echo "  4) 修改登录信息"
         echo "  5) 配置监听 IP / HTTPS 证书"
         echo "  6) 查看面板状态"
-        echo "  7) 返回主菜单"
-        echo "  8) 设置面板访问 IP 白名单"
+        echo "  7) 设置面板访问 IP 白名单"
+        echo "  8) 返回主菜单"
         echo "========================================"
         read -rp "请选择操作 [1-8]: " panel_choice
 
@@ -3824,8 +3824,8 @@ do_panel_menu() {
             4) update_panel_login ;;
             5) update_panel_tls ;;
             6) systemctl status "${PANEL_SERVICE}" --no-pager || true ;;
-            7) break ;;
-            8) update_panel_access ;;
+            7) update_panel_access ;;
+            8) break ;;
             *) err "无效选择，请输入 1-8。" ;;
         esac
     done
