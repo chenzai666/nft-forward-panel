@@ -3164,7 +3164,7 @@ table{width:100%;border-collapse:separate;border-spacing:0 10px;padding:0 14px 1
 <footer><button type="button" class="danger" id="noticeRemove" hidden>撤下公告</button><button type="button" class="ghost" id="noticeCancel">取消</button><button id="noticeSave" type="submit">发布公告</button></footer>
 </form></dialog>
 <div class="status-grid"><div class="metric"><div class="label">nftables</div><div class="value" id="nftState">-</div><div class="hint">&#x7cfb;&#x7edf;&#x670d;&#x52a1;&#x72b6;&#x6001;</div></div><div class="metric"><div class="label">Web &#x9762;&#x677f;</div><div class="value" id="panelState">-</div><div class="hint">&#x9762;&#x677f;&#x670d;&#x52a1;</div></div><div class="metric"><div class="label">&#x666e;&#x901a;&#x8f6c;&#x53d1;</div><div class="value" id="portCount">0</div><div class="hint">DNAT &#x89c4;&#x5219;&#x6570;&#x91cf;</div></div><div class="metric"><div class="label">DNS &#x8f6c;&#x53d1;</div><div class="value" id="dnsCount">0</div><div class="hint">&#x57df;&#x540d;&#x89c4;&#x5219;&#x6570;&#x91cf;</div></div></div>
-<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.7</span></p></section>
+<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.8</span></p></section>
 <section class="panel"><div class="panel-head"><h2>&#x89c4;&#x5219;&#x5217;&#x8868;</h2><span class="badge blue" id="totalBadge">0 &#x6761;</span></div><div class="panel-body"><div id="allRules"></div></div></section></div></main></div>
 <script>
 const $=id=>document.getElementById(id);let editPort=null;let editDns=null;
@@ -3232,6 +3232,53 @@ async function testConn(btn){const out=btn.parentElement.querySelector('.testout
 $('logoutBtn').addEventListener('click',async()=>{try{await fetch('/api/logout',{method:'POST'})}catch(_){}location.href='/login'});$('refreshBtn').addEventListener('click',load);$('reloadBtn').addEventListener('click',reloadRules);$('exportBtn').addEventListener('click',exportRules);$('importBtn').addEventListener('click',()=>$('importFile').click());$('importFile').addEventListener('change',e=>importRules(e.target.files[0]));$('addRuleBtn').addEventListener('click',addRule);$('addDnsBtn').addEventListener('click',addDns);document.querySelectorAll('#formTabs .tab').forEach(btn=>btn.addEventListener('click',()=>switchForm(btn.dataset.form)));document.addEventListener('click',e=>{const copy=e.target.closest('.copydns');if(copy){clearDnsEdit();switchForm('dns');$('domain').value=copy.dataset.domain;$('ddport').value=copy.dataset.dport;$('dlport').focus();return}const delBtn=e.target.closest('.delbtn');if(delBtn)del(delBtn.dataset.kind,delBtn.dataset.id);const testBtn=e.target.closest('.testbtn');if(testBtn)testConn(testBtn);const editBtn=e.target.closest('.editbtn');if(editBtn)edit(editBtn)});load();
 </script></body></html>"""
 
+ACCESS_DENIED_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>访问暂未开放</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; min-height: 100svh; display: grid; place-items: center; padding: 24px; font: 16px/1.7 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; color: #eef4ff; background: radial-gradient(ellipse at 75% 12%, #162d4b, transparent 54%), #090f1c; }
+  main { width: min(100%, 830px); overflow: hidden; border: 1px solid #293a53; border-radius: 28px; background: #101b2e; box-shadow: 0 28px 80px #03081399; }
+  .content { display: grid; grid-template-columns: 1.35fr 1fr; align-items: center; min-height: 340px; }
+  .copy { padding: 48px 0 48px 48px; position: relative; z-index: 1; }
+  .badge { display: inline-flex; align-items: center; gap: 9px; padding: 5px 12px; border: 1px solid #2a5068; border-radius: 99px; background: #142c40; color: #a7e0f1; font: 700 11px/1.6 system-ui, sans-serif; letter-spacing: .14em; }
+  .badge::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #7de0ea; }
+  h1 { margin: 18px 0 12px; font-size: clamp(28px, 5vw, 44px); line-height: 1.24; letter-spacing: .02em; }
+  p { margin: 0; max-width: 30em; color: #bac9df; }
+  .art { width: 100%; padding: 16px 20px 16px 0; }
+  footer { padding: 18px 48px; border-top: 1px solid #253650; display: flex; justify-content: space-between; gap: 12px; color: #9db0cb; font-size: 12px; letter-spacing: .08em; }
+  @media (max-width: 610px) { body { padding: 16px; } .content { display: block; min-height: 0; } .copy { padding: 34px 25px 30px; } .art { display: none; } footer { padding: 15px 25px; } }
+</style>
+</head>
+<body>
+<main aria-labelledby="title">
+  <div class="content">
+    <div class="copy">
+      <div class="badge">ACCESS RESTRICTED</div>
+      <h1 id="title">访问暂未开放</h1>
+      <p>请从已授权的网络访问，或联系管理员获取访问权限。</p>
+    </div>
+    <svg class="art" viewBox="0 0 320 300" fill="none" aria-hidden="true" focusable="false">
+      <defs><linearGradient id="shield" x1="88" y1="65" x2="230" y2="235" gradientUnits="userSpaceOnUse"><stop stop-color="#2798b5" stop-opacity=".49"/><stop offset="1" stop-color="#183052" stop-opacity=".36"/></linearGradient><radialGradient id="glow"><stop stop-color="#3d98cc" stop-opacity=".24"/><stop offset="1" stop-color="#3d98cc" stop-opacity="0"/></radialGradient></defs>
+      <circle cx="158" cy="150" r="136" fill="url(#glow)"/>
+      <circle cx="158" cy="150" r="119" stroke="#355572" stroke-dasharray="3 8"/>
+      <circle cx="158" cy="150" r="94" stroke="#34536e"/>
+      <circle cx="73" cy="68" r="4" fill="#76d7e8"/><circle cx="253" cy="221" r="4" fill="#76d7e8"/>
+      <path d="M158 71c24 13 43 19 64 23v46c0 40-26 72-64 90-38-18-64-50-64-90V94c21-4 40-10 64-23Z" fill="url(#shield)" stroke="#76d7e8" stroke-width="2"/>
+      <rect x="137" y="142" width="42" height="34" rx="8" stroke="#c1f0fa" stroke-width="3"/>
+      <path d="M147 142v-9a11 11 0 0 1 22 0v9m-11 14v7" stroke="#c1f0fa" stroke-width="3" stroke-linecap="round"/>
+    </svg>
+  </div>
+  <footer><span>访问控制</span><span>HTTP 403</span></footer>
+</main>
+</body>
+</html>""".encode('utf-8')
+
+
 class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
@@ -3248,10 +3295,25 @@ class Handler(BaseHTTPRequestHandler):
             if mode != 'off' and not any(address in net for net in networks):
                 raise PermissionError
         except (OSError, ValueError):
-            self.fail(HTTPStatus.FORBIDDEN, '面板访问受限，请在 VPS 菜单检查 IP 白名单')
+            self.access_denied()
             return False
         self.visitor_ip = str(address)
         return True
+
+    def access_denied(self):
+        path = self.path.partition('?')[0]
+        if path == '/api' or path.startswith('/api/') or self.command not in ('GET', 'HEAD'):
+            self.fail(HTTPStatus.FORBIDDEN, '当前请求无权访问')
+            return
+        self.send_response(HTTPStatus.FORBIDDEN)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Length', str(len(ACCESS_DENIED_HTML)))
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(ACCESS_DENIED_HTML)
 
     timeout = 30
 
@@ -3270,7 +3332,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        if self.command != 'HEAD':
+            self.wfile.write(raw)
 
     def session_token(self):
         header = self.headers.get("Cookie", "")
