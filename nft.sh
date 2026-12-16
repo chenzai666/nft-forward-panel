@@ -3998,6 +3998,198 @@ do_clear_all() {
     fi
 }
 
+# ============== 卸载管理 ==============
+backup_uninstall_state() {
+    local dir="$1" file
+    for file in "$MAIN_CONF" "$CONF_FILE" "$DNS_CONF_FILE" "$DNS_USER_CONF" "$DNSMASQ_CONF" \
+        "$PANEL_SERVICE_FILE" "$DNS_SET_SYNC_SCRIPT" /etc/systemd/system/dns-nft-sync.{timer,service} \
+        /etc/iptables/rules.{v4,v6} /etc/sysconfig/{iptables,ip6tables}; do
+        [[ ! -e "$file" ]] || cp -a --parents -- "$file" "$dir" || return 1
+    done
+    if command -v nft >/dev/null 2>&1; then
+        nft list ruleset >"$dir/live-nftables.nft" || return 1
+    fi
+    if command -v iptables-save >/dev/null 2>&1; then
+        iptables-save >"$dir/live-iptables.v4" || return 1
+    fi
+    if command -v ip6tables-save >/dev/null 2>&1; then
+        ip6tables-save >"$dir/live-iptables.v6" || return 1
+    fi
+}
+
+check_uninstall_nftables() {
+    local tables other file service
+    for service in firewalld ufw docker; do
+        if systemctl is-active --quiet "$service"; then
+            err "${service} 正在运行。请先确认其防火墙依赖，或只清理本项目。"
+            return 1
+        fi
+    done
+    if command -v nft >/dev/null 2>&1; then
+        tables=$(nft list tables) || return 1
+        other=$(printf '%s\n' "$tables" | awk 'NF && $0 !~ /^table ip (port_forward|port_forward_dns)[[:space:]]*$/')
+        if [[ -n "$other" ]]; then
+            warn "检测到其他 nftables 表，不卸载系统软件包："
+            printf '%s\n' "$other"
+            return 1
+        fi
+    fi
+    if [[ -e "$MAIN_CONF" ]]; then
+        if ! awk '$0 !~ /^[[:space:]]*(#.*|flush ruleset[[:space:]]*|include[[:space:]]+"\/etc\/nftables\.d\/\*\.conf"[[:space:]]*)?$/ { exit 1 }' "$MAIN_CONF"; then
+            err '主配置包含自定义内容，请先人工核对；也可选「只清理本项目」。'
+            return 1
+        fi
+    fi
+    for file in "$CONF_DIR"/*.conf; do
+        [[ -e "$file" && "$file" != "$CONF_FILE" && "$file" != "$DNS_CONF_FILE" ]] || continue
+        err "发现额外的持久化配置：$file"
+        return 1
+    done
+}
+
+check_uninstall_persistent() {
+    local dir="$1" file
+    for file in "$dir"/live-iptables.{v4,v6} /etc/iptables/rules.{v4,v6} /etc/sysconfig/{iptables,ip6tables}; do
+        [[ -e "$file" ]] || continue
+        # User-defined chains have policy '-'; empty ACCEPT chains are harmless.
+        if ! awk '/^[[:space:]]*-A[[:space:]]/ || ($1 ~ /^:/ && $2 != "-" && $2 != "ACCEPT") { exit 1 }' "$file"; then
+            err "检测到现有 iptables 规则、非 ACCEPT 默认策略或文件不可读：$file。未卸载持久化软件包。"
+            return 1
+        fi
+    done
+    for file in /usr/share/netfilter-persistent/plugins.d/*; do
+        [[ -x "$file" ]] || continue
+        case "${file##*/}" in
+            15-ip4tables|25-ip6tables) ;;
+            *) err "发现其他持久化插件：$file"; return 1 ;;
+        esac
+    done
+}
+
+remove_forward_project() {
+    local dir="$1" unit state file
+    for unit in "$PANEL_SERVICE" "$DNS_SET_SYNC_TIMER" "$DNS_SET_SYNC_SERVICE"; do
+        state=$(systemctl show -p LoadState --value "$unit") || [[ "$state" == not-found ]] || return 1
+        if [[ "$state" != not-found ]]; then
+            systemctl stop "$unit" || return 1
+            if [[ "$unit" != "$DNS_SET_SYNC_SERVICE" ]]; then
+                systemctl disable "$unit" || return 1
+            fi
+        fi
+    done
+    if command -v nft >/dev/null 2>&1; then
+        printf '%s\n' 'add table ip port_forward' 'delete table ip port_forward' \
+            'add table ip port_forward_dns' 'delete table ip port_forward_dns' | nft -f - || return 1
+    fi
+    mkdir -p -- "$dir/disabled" || return 1
+    for file in "$CONF_FILE" "$DNS_CONF_FILE" "$DNS_USER_CONF" "$DNSMASQ_CONF" \
+        /etc/systemd/system/dns-nft-sync.{timer,service} "$DNS_SET_SYNC_SCRIPT"; do
+        [[ -e "$file" || -L "$file" ]] || continue
+        local dest="$dir/disabled${file%/*}"
+        mkdir -p -- "$dest" && mv -- "$file" "$dest/" || return 1
+    done
+    systemctl daemon-reload || return 1
+    info '本项目的 nftables 表和开机转发配置已清理，面板已停用。'
+    info '保留面板程序、系统防火墙放行规则和 IP 转发设置；未确认归属的旧规则不会自动删除。'
+}
+
+uninstall_apt_plan() {
+    local output package action wanted expected
+    output=$(LC_ALL=C apt-get -s -o APT::Get::AutomaticRemove=false remove -- "$@") || return 1
+    printf '%s\n' "$output"
+    while read -r action package _; do
+        case "$action" in
+            Remv)
+                expected=0
+                for wanted in "$@"; do
+                    [[ "${package%%:*}" != "$wanted" ]] || expected=1
+                done
+                [[ "$expected" == 1 ]] || { err "卸载还会移除其他软件包：$package"; return 1; }
+                ;;
+            Inst|Conf|Purg) err "卸载包含额外的软件包动作：$action $package"; return 1 ;;
+        esac
+    done <<< "$output"
+}
+
+do_uninstall_menu() {
+    echo '  1) 只清理本项目（保留系统软件包，推荐）'
+    echo '  2) 清理本项目并卸载 nftables'
+    echo '  3) 只卸载 iptables 持久化软件包'
+    echo '  4) 清理本项目并卸载两类软件包'
+    echo '  0) 返回主菜单'
+    local choice confirm dir manager package
+    local clean=no nft_pkg=no persist_pkg=no
+    local -a packages=() installed=()
+    read -rp '请选择 [0-4]: ' choice || return 0
+    case "$choice" in
+        1) clean=yes ;;
+        2) clean=yes; nft_pkg=yes ;;
+        3) persist_pkg=yes ;;
+        4) clean=yes; nft_pkg=yes; persist_pkg=yes ;;
+        0|'') return 0 ;;
+        *) err '无效选项。'; return 1 ;;
+    esac
+    if [[ "$nft_pkg" == yes || "$persist_pkg" == yes ]]; then
+        manager=$(detect_pkg_manager)
+        case "$manager" in
+            apt|dnf|yum|pacman) ;;
+            *) err '无法识别包管理器，可选择只清理本项目。'; return 1 ;;
+        esac
+        [[ "$nft_pkg" != yes ]] || packages+=(nftables)
+        if [[ "$persist_pkg" == yes ]]; then
+            case "$manager" in
+                apt) packages+=(iptables-persistent netfilter-persistent) ;;
+                dnf|yum) packages+=(iptables-services) ;;
+                pacman) info 'Arch 无单独持久化包；保留 iptables 及其服务。'; persist_pkg=no ;;
+            esac
+        fi
+        for package in "${packages[@]}"; do
+            case "$manager" in
+                apt) dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null | grep -qx 'installed' || continue ;;
+                dnf|yum) rpm -q "$package" >/dev/null 2>&1 || continue ;;
+                pacman) pacman -Q "$package" >/dev/null 2>&1 || continue ;;
+            esac
+            installed+=("$package")
+        done
+        [[ ${#installed[@]} -gt 0 || "$clean" == yes ]] || { info '没有需要卸载的软件包。'; return 0; }
+    fi
+    [[ "$clean" != yes ]] || warn '本项目转发将停止。请确保当前 SSH 不经过本项目转发端口。'
+    if [[ ${#installed[@]} -gt 0 ]]; then
+        printf '拟卸载的系统软件包：%s\n' "${installed[*]}"
+    fi
+    read -rp '将先备份规则。输入 UNINSTALL 确认，其他输入取消：' confirm || return 0
+    [[ "$confirm" == UNINSTALL ]] || return 0
+    if [[ "$nft_pkg" == yes ]] && ! check_uninstall_nftables; then return 1; fi
+    dir=$(mktemp -d /root/nft-forward-uninstall.XXXXXXXX) || return 1
+    info "备份目录：$dir"
+    backup_uninstall_state "$dir" || { err '备份失败，已停止卸载。'; return 1; }
+    if [[ "$persist_pkg" == yes ]] && ! check_uninstall_persistent "$dir"; then return 1; fi
+    if [[ ${#installed[@]} -gt 0 ]]; then
+        case "$manager" in
+            apt) uninstall_apt_plan "${installed[@]}" || return 1 ;;
+            dnf|yum) rpm -e --test "${installed[@]}" || { err '卸载会影响包依赖，已停止。'; return 1; } ;;
+            pacman) pacman -R --print -- "${installed[@]}" || return 1 ;;
+        esac
+    fi
+    if [[ "$clean" == yes ]] && ! remove_forward_project "$dir"; then
+        err "项目清理未完成，软件包未卸载。请检查错误和备份：$dir"
+        return 1
+    fi
+    if [[ ${#installed[@]} -gt 0 ]]; then
+        # Keep the package manager's final transaction prompt; do not autoremove dependencies.
+        case "$manager" in
+            apt) apt-get -o APT::Get::AutomaticRemove=false remove -- "${installed[@]}" ;;
+            dnf|yum) "$manager" remove --setopt=clean_requirements_on_remove=False "${installed[@]}" ;;
+            pacman) pacman -R -- "${installed[@]}" ;;
+        esac
+        if [[ $? -ne 0 ]]; then
+            warn "软件包未全部卸载。备份：$dir"
+            return 1
+        fi
+    fi
+    info "操作完成；备份保留在 $dir。"
+}
+
 # ====================================================
 # 主菜单
 # ====================================================
@@ -4016,9 +4208,10 @@ main_menu() {
         echo "  7) 诊断/自检"
         echo "  8) DNS 动态转发管理"
         echo "  9) Web 面板管理"
-        echo "  10) 退出"
+        echo "  10) 卸载管理（nftables / 持久化）"
+        echo "  11) 退出"
         echo "========================================"
-        read -rp "请选择操作 [1-10]: " choice
+        read -rp "请选择操作 [1-11]: " choice || return 0
 
         case "$choice" in
             1) do_install ;;
@@ -4030,12 +4223,13 @@ main_menu() {
             7) do_diagnose ;;
             8) do_dns_forward_menu ;;
             9) do_panel_menu ;;
-            10)
+            10) do_uninstall_menu ;;
+            11)
                 info "再见！"
                 exit 0
                 ;;
                 *)
-                err "无效选择，请输入 1-10。"
+                err "无效选择，请输入 1-11。"
                 ;;
         esac
     done
