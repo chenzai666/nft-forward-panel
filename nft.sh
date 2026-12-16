@@ -2694,35 +2694,60 @@ def access_config():
     return data['mode'], access_networks(data.get('allow'))
 
 
+def write_access_config(mode, nets):
+    fd, tmp = tempfile.mkstemp(prefix='.panel-access-', dir=CONF_DIR)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump({'mode': mode, 'allow': [str(n) for n in nets]}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, ACCESS_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def panel_access_cli(args):
     if args == ['show']:
         mode, nets = access_config()
         print({'off': '未启用（仍需登录）', 'direct': '直连', 'proxy': '本机 Nginx 反代'}[mode])
         for net in nets:
             print('  ' + str(net))
-    elif args == ['off']:
-        try:
-            os.unlink(ACCESS_FILE)
-        except FileNotFoundError:
-            pass
-    elif len(args) == 1 and args[0] in ('direct', 'proxy'):
+        return
+    if len(args) != 1 or args[0] not in ('off', 'direct', 'proxy', 'remove'):
+        raise ValueError('用法: nft-forward-panel --access show|off|direct|proxy|remove')
+    action = args[0]
+    if action != 'off':
         line = sys.stdin.readline(16385)
         if len(line) > 16384:
             raise ValueError('白名单输入过长')
-        entries = re.split(r'[\s,，]+', line.strip())
-        nets = access_networks(entries)
-        fd, tmp = tempfile.mkstemp(prefix='.panel-access-', dir=CONF_DIR)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump({'mode': args[0], 'allow': [str(n) for n in nets]}, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, ACCESS_FILE)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-    else:
-        raise ValueError('用法: nft-forward-panel --access show|off|direct|proxy')
+        requested = access_networks(re.split(r'[\s,，]+', line.strip()))
+
+    # Serialize menu/CLI writes so simultaneous appends do not lose entries.
+    import fcntl
+    with open(ACCESS_FILE + '.lock', 'a', encoding='utf-8') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if action == 'off':
+            try:
+                os.unlink(ACCESS_FILE)
+            except FileNotFoundError:
+                pass
+            return
+        mode, current = access_config()
+        if action == 'remove':
+            missing = [str(net) for net in requested if net not in current]
+            if missing:
+                raise ValueError('未找到完全匹配的条目：' + ', '.join(missing))
+            remaining = tuple(net for net in current if net not in requested)
+            if not remaining:
+                raise ValueError('请至少保留一条白名单。若要恢复所有来源访问，请明确选择「关闭白名单」。')
+            write_access_config(mode, remaining)
+        else:
+            merged = tuple(dict.fromkeys(current + requested))
+            if len(merged) > 256:
+                raise ValueError('白名单最多 256 条，请先删除不需要的条目')
+            if merged != current or action != mode:
+                write_access_config(action, merged)
 
 
 def access_ip(value):
@@ -3127,7 +3152,7 @@ table{width:100%;border-collapse:separate;border-spacing:0 10px;padding:0 14px 1
 <footer><button type="button" class="danger" id="noticeRemove" hidden>撤下公告</button><button type="button" class="ghost" id="noticeCancel">取消</button><button id="noticeSave" type="submit">发布公告</button></footer>
 </form></dialog>
 <div class="status-grid"><div class="metric"><div class="label">nftables</div><div class="value" id="nftState">-</div><div class="hint">&#x7cfb;&#x7edf;&#x670d;&#x52a1;&#x72b6;&#x6001;</div></div><div class="metric"><div class="label">Web &#x9762;&#x677f;</div><div class="value" id="panelState">-</div><div class="hint">&#x9762;&#x677f;&#x670d;&#x52a1;</div></div><div class="metric"><div class="label">&#x666e;&#x901a;&#x8f6c;&#x53d1;</div><div class="value" id="portCount">0</div><div class="hint">DNAT &#x89c4;&#x5219;&#x6570;&#x91cf;</div></div><div class="metric"><div class="label">DNS &#x8f6c;&#x53d1;</div><div class="value" id="dnsCount">0</div><div class="hint">&#x57df;&#x540d;&#x89c4;&#x5219;&#x6570;&#x91cf;</div></div></div>
-<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.4</span></p></section>
+<div id="msg" class="msg"></div><div class="stack"><section class="panel"><div class="panel-head"><h2>&#x65b0;&#x589e;&#x89c4;&#x5219;</h2><span class="badge green">&#x81ea;&#x52a8;&#x91cd;&#x8f7d;</span></div><div class="tabs" id="formTabs"><button class="tab active" data-form="port">&#x666e;&#x901a;</button><button class="tab" data-form="dns">DNS</button></div><div id="portForm" class="form unified-fields"><div class="field"><label>&#x540d;&#x79f0;</label><input id="name" placeholder="&#x4f8b;&#x5982; web-api"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="lport" placeholder="10000"></div><div class="field"><label>&#x76ee;&#x6807;&#x5730;&#x5740;</label><input id="target" placeholder="1.2.3.4:443 ? example.com:443"></div><button id="addRuleBtn">&#x6dfb;&#x52a0;&#x8f6c;&#x53d1;</button></div><div id="dnsForm" class="form dns-fields" style="display:none"><div class="field"><label>名称</label><input id="dnsname" maxlength="60" placeholder="例如 香港节点"></div><div class="field"><label>&#x57df;&#x540d;</label><input id="domain" placeholder="example.com"></div><div class="field"><label>&#x672c;&#x673a;&#x7aef;&#x53e3;</label><input id="dlport" placeholder="10001"></div><div class="field"><label>&#x76ee;&#x6807;&#x7aef;&#x53e3;</label><input id="ddport" placeholder="443"></div><div class="field"><label>nft set</label><input id="setname" placeholder="&#x53ef;&#x7559;&#x7a7a;"></div><button id="addDnsBtn">&#x6dfb;&#x52a0; DNS &#x8f6c;&#x53d1;</button></div><p class="side-note">&#x76ee;&#x6807;&#x5730;&#x5740;&#x53ef;&#x76f4;&#x63a5;&#x586b; IP:&#x7aef;&#x53e3; &#x6216; &#x57df;&#x540d;:&#x7aef;&#x53e3;&#xff1b;&#x57df;&#x540d;&#x4f1a;&#x81ea;&#x52a8;&#x5199;&#x5165; DNS &#x52a8;&#x6001;&#x8f6c;&#x53d1;&#x3002;&#x7248;&#x672c; <span id="panelVersion">2026.06.27.9-multiport.5</span></p></section>
 <section class="panel"><div class="panel-head"><h2>&#x89c4;&#x5219;&#x5217;&#x8868;</h2><span class="badge blue" id="totalBadge">0 &#x6761;</span></div><div class="panel-body"><div id="allRules"></div></div></section></div></main></div>
 <script>
 const $=id=>document.getElementById(id);let editPort=null;let editDns=null;
@@ -3763,22 +3788,23 @@ update_panel_tls() {
 }
 
 update_panel_access() {
-    if [[ ! -x "$PANEL_BIN" ]] || ! grep -Fq 'def panel_access_cli(' "$PANEL_BIN"; then
+    if [[ ! -x "$PANEL_BIN" ]] || ! grep -Fq 'def write_access_config(' "$PANEL_BIN"; then
         err "请先用 Web 面板菜单 [1] 安装或更新面板。"
         return 1
     fi
     info "当前访问白名单："
-    "$PANEL_BIN" --access show || warn "配置读取失败，可在此重新设置或关闭。"
-    echo "  1) 直连：按连接来源 IP 检查，无需 Nginx"
-    echo "  2) 本机 Nginx / 宝塔反代：按真实来源 IP 检查"
+    "$PANEL_BIN" --access show || warn "配置读取失败，可在此关闭后重新设置。"
+    echo "  1) 直连：追加允许的 IP 或网段"
+    echo "  2) 本机 Nginx / 宝塔反代：追加允许的 IP 或网段"
     echo "  3) 关闭白名单（仍需登录）"
+    echo "  4) 删除已有 IP 或网段"
     echo "  0) 返回"
-    local choice mode entries
-    read -rp "请选择 [0-3]: " choice || return 0
+    local choice action entries
+    read -rp "请选择 [0-4]: " choice || return 0
     case "$choice" in
-        1) mode=direct ;;
+        1) action=direct ;;
         2)
-            mode=proxy
+            action=proxy
             echo '先在本机 Nginx 代理配置确认 proxy_set_header X-Real-IP $remote_addr; 并关闭代理缓存。'
             echo '后端须指向本机回环地址；若还有 CDN 或上级代理，先确认 Nginx 已获得真实客户端 IP。'
             ;;
@@ -3786,13 +3812,18 @@ update_panel_access() {
             "$PANEL_BIN" --access off || return 1
             info "已关闭 IP 白名单；仍需正常登录。"
             return 0 ;;
+        4) action=remove ;;
         0|'') return 0 ;;
         *) err "无效选择。"; return 1 ;;
     esac
-    echo '请输入允许访问的客户端 IP 或 CIDR，用空格或逗号分隔。先包含你浏览器的出口 IP。'
-    read -rp "白名单（留空取消）: " entries || return 0
+    if [[ "$action" == remove ]]; then
+        echo '请输入上方列出的 IP 或网段（精确匹配）；多个条目用空格或逗号分隔。'
+    else
+        echo '新 IP 或网段用空格或逗号分隔。保留旧条目，并按所选的直连或反代模式生效。'
+    fi
+    read -rp "IP 或网段（留空取消）: " entries || return 0
     [[ -n "$entries" ]] || return 0
-    if printf '%s\n' "$entries" | "$PANEL_BIN" --access "$mode"; then
+    if printf '%s\n' "$entries" | "$PANEL_BIN" --access "$action"; then
         info "白名单已即时生效。如果打不开面板，可回到这里选择 [3] 恢复。"
     else
         err "保存失败，原配置保持不变。"
